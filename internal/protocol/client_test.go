@@ -168,6 +168,15 @@ func testChunks() [][]byte {
 	return chunks
 }
 
+func testChunksRaw() []byte {
+	chunks := testChunks()
+	raw := make([]byte, 0, ScreenRawBytes)
+	for _, chunk := range chunks {
+		raw = append(raw, chunk...)
+	}
+	return raw
+}
+
 func chunkReadSteps(chunks [][]byte) []readStep {
 	steps := make([]readStep, 0, len(chunks)*2)
 	for _, chunk := range chunks {
@@ -231,6 +240,20 @@ func TestPing(t *testing.T) {
 	}
 }
 
+func TestPingSkipsStaleFrame(t *testing.T) {
+	m := &mockTransport{readFn: scriptedReads(t,
+		readStep{ep: EpCtrlIn, data: settingsResponse(uint32(LanguageZH))},
+		readStep{ep: EpCtrlIn, data: pingResponse()},
+	)}
+	info, err := NewClient(m).Ping()
+	if err != nil {
+		t.Fatalf("跳过陈旧应答后 Ping 应成功: %v", err)
+	}
+	if info.Version() != "1.0" {
+		t.Fatalf("版本字符串错误: %s", info.Version())
+	}
+}
+
 func TestPingErrors(t *testing.T) {
 	badMagic := pingResponse()
 	badMagic[0] = 0x00
@@ -239,19 +262,27 @@ func TestPingErrors(t *testing.T) {
 	badStatus := pingResponse()
 	badStatus[3] = 1
 
+	repeat := func(data []byte, n int) []readStep {
+		steps := make([]readStep, n)
+		for i := range steps {
+			steps[i] = readStep{ep: EpCtrlIn, data: data}
+		}
+		return steps
+	}
+
 	tests := []struct {
-		name string
-		step readStep
+		name  string
+		steps []readStep
 	}{
-		{name: "应答过短", step: readStep{ep: EpCtrlIn, data: pingResponse()[:10]}},
-		{name: "帧头错误", step: readStep{ep: EpCtrlIn, data: badMagic}},
-		{name: "命令字错误", step: readStep{ep: EpCtrlIn, data: badCmd}},
-		{name: "状态错误", step: readStep{ep: EpCtrlIn, data: badStatus}},
-		{name: "读取失败", step: readStep{ep: EpCtrlIn, err: errors.New("device gone")}},
+		{name: "应答过短", steps: repeat(pingResponse()[:10], 4)},
+		{name: "帧头错误", steps: repeat(badMagic, 4)},
+		{name: "命令字错误", steps: repeat(badCmd, 4)},
+		{name: "状态错误", steps: []readStep{{ep: EpCtrlIn, data: badStatus}}},
+		{name: "读取失败", steps: []readStep{{ep: EpCtrlIn, err: errors.New("device gone")}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := &mockTransport{readFn: scriptedReads(t, tt.step)}
+			m := &mockTransport{readFn: scriptedReads(t, tt.steps...)}
 			if _, err := NewClient(m).Ping(); err == nil {
 				t.Fatal("期望 Ping 返回错误")
 			}
@@ -405,7 +436,8 @@ func TestGetSettings(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				m := &mockTransport{readFn: scriptedReads(t, readStep{ep: EpCtrlIn, data: tt.data})}
+				data := tt.data
+				m := &mockTransport{readFn: func(byte, int) ([]byte, error) { return data, nil }}
 				if _, err := NewClient(m).GetSettings(); err == nil {
 					t.Fatal("期望 GetSettings 返回错误")
 				}
@@ -620,21 +652,25 @@ func TestGetScreenRaw(t *testing.T) {
 	}
 }
 
-func TestGetScreenRawRetryAfterStatusBusy(t *testing.T) {
+func TestGetScreenRawRecoverAfterStatusBusy(t *testing.T) {
 	chunks := testChunks()
-	steps := []readStep{{ep: EpCtrlIn, data: screenACK(1, 0)}}
+	steps := []readStep{
+		{ep: EpCtrlIn, data: screenACK(1, 0)},
+		{ep: EpCtrlIn, data: screenACK(1, 0)},
+	}
+	steps = append(steps, chunkReadSteps(chunks[1:])...)
 	steps = append(steps, chunkReadSteps(chunks)...)
 
 	m := &mockTransport{readFn: scriptedReads(t, steps...)}
-	raw, err := NewClient(m).GetScreenRaw(context.Background(), 2)
+	raw, err := NewClient(m).GetScreenRaw(context.Background(), 1)
 	if err != nil {
-		t.Fatalf("重试后应成功: %v", err)
+		t.Fatalf("自动恢复后应成功: %v", err)
 	}
-	if len(raw) != ScreenRawBytes {
-		t.Fatalf("屏幕数据长度错误: %d", len(raw))
+	if len(raw) != ScreenRawBytes || !bytes.Equal(raw, testChunksRaw()) {
+		t.Fatalf("屏幕数据重组错误: len=%d", len(raw))
 	}
-	if len(m.flushes) != 1 || !bytes.Equal(m.flushes[0], []byte{EpCtrlIn, EpDataIn}) {
-		t.Fatalf("重试前未正确 FlushPipes: %+v", m.flushes)
+	if len(m.flushes) != 1 {
+		t.Fatalf("恢复失败候选后应 FlushPipes 一次, 实际 %d", len(m.flushes))
 	}
 }
 
@@ -657,7 +693,11 @@ func TestGetScreenRawRetryAfterLengthMismatch(t *testing.T) {
 }
 
 func TestGetScreenRawStatusBusyDiagnostic(t *testing.T) {
-	m := &mockTransport{readFn: scriptedReads(t, readStep{ep: EpCtrlIn, data: screenACK(1, 0)})}
+	steps := make([]readStep, 0, 6)
+	for range 6 {
+		steps = append(steps, readStep{ep: EpCtrlIn, data: screenACK(1, 0)})
+	}
+	m := &mockTransport{readFn: scriptedReads(t, steps...)}
 	_, err := NewClient(m).GetScreenRaw(context.Background(), 1)
 	if err == nil {
 		t.Fatal("status=1 应返回错误")
@@ -666,9 +706,6 @@ func TestGetScreenRawStatusBusyDiagnostic(t *testing.T) {
 		if !strings.Contains(err.Error(), text) {
 			t.Fatalf("诊断信息缺少 %q: %v", text, err)
 		}
-	}
-	if len(m.flushes) != 0 {
-		t.Fatal("最后一次失败后不应再 FlushPipes")
 	}
 }
 

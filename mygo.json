@@ -1,0 +1,10 @@
+{
+  "name": "C-thermal Studio",
+  "identifier": "com.cthermal.studio",
+  "version": "0.1.0",
+  "out": "build",
+  "copyright": "© 2026 C-thermal",
+  "windows": {
+    "displayName": "C-thermal Studio"
+  }
+}

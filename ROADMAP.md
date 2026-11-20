@@ -1,5 +1,13 @@
 # C-thermal Studio 目标方向与演进计划
 
+## 当前实现状态（v0.1.0）
+
+- **Phase 0 完成**：纯 Go 工程骨架、WinUSB 传输层、`AA55` 协议层与设备连接状态机均已落地。
+- **Phase 1 完成**：设备信息栏、320×240 屏幕镜像、截图/剪贴板、虚拟遥控器与参数配置面板可用。
+- **Phase 2 完成**：SD 卡相册、串口日志与基于 Media Foundation 的 UVC 实时热成像预览均已落地。
+- **Phase 3 完成**：升级页、后台升级作业、`.bin` → `.uf2` 转换与自动进入 Bootloader 已落地；已用真实固件完成真机刷写并恢复 App。
+- **Phase 4 未开始**：原始温度矩阵传输与 PC 端高级测温分析尚未启动。
+
 ## 1. 项目定位
 
 **C-thermal Studio** 是面向 **C-thermal**（AT32F435 + MLX90640 热成像相机）的轻量级 PC 桌面配套软件，基于 **Go + MyGo**（`github.com/egoist/mygo`）构建。

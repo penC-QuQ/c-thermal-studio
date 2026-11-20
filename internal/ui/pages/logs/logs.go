@@ -1,0 +1,334 @@
+package logs
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"c-thermal-studio/internal/app"
+	"c-thermal-studio/internal/logview"
+	"c-thermal-studio/internal/serial"
+	"c-thermal-studio/internal/ui/common"
+)
+
+const (
+	autoPort  = "自动检测"
+	pollEvery = 300 * time.Millisecond
+)
+
+type logRow struct {
+	at   string
+	text string
+	key  string
+}
+
+type Page struct {
+	app     *app.App
+	session *logview.Session
+
+	ports       []serial.PortInfo
+	portOptions []string
+	portChoice  string
+	portErr     string
+
+	filter   string
+	filtered []logRow
+	list     ui.ListState
+
+	startErr string
+}
+
+func New(a *app.App) *Page {
+	p := &Page{
+		app:         a,
+		session:     logview.New(),
+		portOptions: []string{autoPort},
+		portChoice:  autoPort,
+	}
+	p.loadPorts()
+	return p
+}
+
+func (p *Page) View(c *ui.Context) {
+	p.applyFilter(p.session.Lines())
+
+	root := ui.Column(c).Fill().Padding(20).Gap(12)
+	root.OnUnmount(p.session.Stop)
+	root.Children(func() {
+		p.toolbar(c)
+
+		info := p.session.Info()
+		paused := info.Running && info.Paused
+		p.logArea(c)
+
+		if info.Running || paused {
+			c.After(pollEvery)
+		}
+	})
+}
+
+func (p *Page) toolbar(c *ui.Context) {
+	t := c.Theme()
+	info := p.session.Info()
+	paused := info.Running && info.Paused
+
+	ui.Column(c).Padding(12).Gap(10).Radius(12).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "端口").FontSize(12).TextColor(t.TextMuted)
+
+			sel := ui.Select(c.Key("logs-port"), &p.portChoice, p.portOptions).
+				Width(240).Label("串口端口").Disabled(info.Running)
+			if sel.Changed() {
+				p.startErr = ""
+			}
+
+			if common.ToolButton(c, common.IconRefresh, "刷新端口").Key("logs-ports").Clicked() {
+				if err := p.loadPorts(); err != nil {
+					p.app.Notify(app.NoticeError, err.Error())
+				}
+				c.Invalidate()
+			}
+
+			ui.Spacer(c)
+
+			if info.Running {
+				if ui.Button(c, "停止监视").Key("logs-toggle").Clicked() {
+					p.session.Stop()
+					c.Invalidate()
+				}
+			} else if ui.PrimaryButton(c, "开始监视").Key("logs-toggle").Clicked() {
+				p.start(c)
+			}
+
+			pauseIcon := common.IconPause
+			pauseLabel := "暂停"
+			if paused {
+				pauseIcon = common.IconPlay
+				pauseLabel = "继续"
+			}
+			if common.ToolButton(c, pauseIcon, pauseLabel).Key("logs-pause").Disabled(!info.Running).Clicked() {
+				p.session.SetPaused(!info.Paused)
+				c.Invalidate()
+			}
+
+			if common.ToolButton(c, common.IconTrash, "清空").Key("logs-clear").
+				Disabled(info.Lines == 0).Clicked() {
+				p.session.Clear()
+				p.filtered = nil
+				p.list = ui.ListState{}
+				c.Invalidate()
+			}
+
+			if common.ToolButton(c, common.IconSave, "导出").Key("logs-export").
+				Disabled(info.Lines == 0).Clicked() {
+				p.export()
+			}
+		})
+
+		info = p.session.Info()
+		p.statusRow(c, info, info.Running && info.Paused)
+	})
+}
+
+func (p *Page) statusRow(c *ui.Context, info logview.Info, paused bool) {
+	t := c.Theme()
+
+	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		field := ui.SearchField(c.Key("logs-search"), &p.filter).
+			Placeholder("过滤日志关键字（不区分大小写）").
+			Label("过滤串口日志").Grow(1).MaxWidth(420)
+		if field.Changed() {
+			p.applyFilter(p.session.Lines())
+			p.list = ui.ListState{}
+		}
+
+		ui.Spacer(c)
+
+		label := "已停止"
+		color := t.TextMuted
+		if info.Running {
+			label = "运行中"
+			color = t.Success
+		}
+		if paused {
+			label = "已暂停"
+			color = t.Warning
+		}
+		common.StatusPill(c, label, color)
+
+		port := info.Port
+		if port == "" {
+			port = "—"
+		}
+		common.Muted(c, "端口 "+port)
+		common.Muted(c, fmt.Sprintf("累计 %d 行", info.Total))
+		if strings.TrimSpace(p.filter) != "" {
+			common.Muted(c, fmt.Sprintf("匹配 %d 行", len(p.filtered)))
+		}
+
+		if errText := p.errorText(info); errText != "" {
+			ui.Text(c, errText).FontSize(12).TextColor(t.Danger).
+				MaxLines(1).MaxWidth(320).Tooltip(errText)
+		}
+	})
+}
+
+func (p *Page) logArea(c *ui.Context) {
+	t := c.Theme()
+	filtered := p.filtered
+
+	p.list.FollowEnd = true
+	p.list.Key = func(i int) any { return filtered[i].key }
+
+	ui.List(c, &p.list, len(filtered), func(i int) {
+		line := filtered[i]
+		ui.Row(c).Padding(2, 12).Gap(8).AlignItems(ui.Baseline).
+			Selectable().Children(func() {
+			ui.Text(c, line.at).Font("monospace").FontSize(12).
+				TextColor(t.TextMuted).Shrink(0)
+			ui.Text(c, line.text).Font("monospace").FontSize(12).
+				Grow(1).SingleLine()
+		})
+	}).Grow(1).Label("串口日志").Padding(6).Background(t.Surface).
+		Border(1, t.Border).Radius(12).KeepScrollbars(true).Children(func() {
+		if len(filtered) > 0 {
+			return
+		}
+		title := "暂无日志"
+		desc := "连接 C-thermal 后点击「开始监视」，固件输出会实时显示在这里。"
+		if strings.TrimSpace(p.filter) != "" {
+			title = "没有匹配的日志"
+			desc = "没有包含该关键字的日志，清空搜索框可显示全部内容。"
+		}
+		common.EmptyState(c, common.IconLogs, title, desc)
+	})
+}
+
+func (p *Page) applyFilter(lines []logview.Line) {
+	query := strings.ToLower(strings.TrimSpace(p.filter))
+	rows := p.filtered[:0]
+	for i := range lines {
+		if query != "" && !strings.Contains(strings.ToLower(lines[i].Text), query) {
+			continue
+		}
+		rows = append(rows, logRow{
+			at:   "[" + lines[i].At.Format("15:04:05.000") + "]",
+			text: lines[i].Text,
+			key:  strconv.Itoa(i) + "|" + strconv.FormatInt(lines[i].At.UnixNano(), 10),
+		})
+	}
+	p.filtered = rows
+}
+
+func (p *Page) start(c *ui.Context) {
+	if err := p.session.Start(p.selectedPort()); err != nil {
+		p.startErr = err.Error()
+		p.app.Notify(app.NoticeError, err.Error())
+	} else {
+		p.startErr = ""
+		p.portErr = ""
+	}
+	c.Invalidate()
+}
+
+func (p *Page) export() {
+	path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:      p.app.Window(),
+		Title:       "导出串口日志",
+		DefaultPath: defaultExportPath(),
+		Filters:     []mygo.FileFilter{{Name: "日志文件", Extensions: []string{"log"}}},
+	})
+	if err != nil {
+		p.app.Notify(app.NoticeError, "打开保存对话框失败: "+err.Error())
+		return
+	}
+	if path == "" {
+		return
+	}
+	if filepath.Ext(path) == "" {
+		path += ".log"
+	}
+	go func() {
+		if err := p.session.Export(path); err != nil {
+			p.app.Notify(app.NoticeError, "导出日志失败: "+err.Error())
+			return
+		}
+		p.app.Notify(app.NoticeSuccess, "日志已导出: "+path)
+	}()
+}
+
+func (p *Page) errorText(info logview.Info) string {
+	if info.Error != "" {
+		return info.Error
+	}
+	if p.startErr != "" {
+		return p.startErr
+	}
+	return p.portErr
+}
+
+func (p *Page) loadPorts() error {
+	previous := p.selectedPort()
+	ports, err := serial.ListPorts()
+	if err != nil {
+		p.portErr = err.Error()
+		return err
+	}
+
+	p.ports = ports
+	p.portOptions = make([]string, 0, len(ports)+1)
+	p.portOptions = append(p.portOptions, autoPort)
+	for _, port := range ports {
+		p.portOptions = append(p.portOptions, portLabel(port))
+	}
+
+	p.portChoice = autoPort
+	for _, port := range ports {
+		if port.Device == previous {
+			p.portChoice = portLabel(port)
+			break
+		}
+	}
+	p.portErr = ""
+	return nil
+}
+
+func (p *Page) selectedPort() string {
+	if p.portChoice == "" || p.portChoice == autoPort {
+		return ""
+	}
+	for _, port := range p.ports {
+		if portLabel(port) == p.portChoice {
+			return port.Device
+		}
+	}
+	return ""
+}
+
+func portLabel(port serial.PortInfo) string {
+	description := strings.TrimSpace(port.Description)
+	if description == "" {
+		return port.Device
+	}
+	return port.Device + " · " + description
+}
+
+func defaultExportPath() string {
+	dir, err := mygo.App.Path(mygo.PathDocuments)
+	if err != nil || dir == "" {
+		if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+			dir = filepath.Join(home, "Documents")
+		} else {
+			dir = "."
+		}
+	}
+	name := "cthermal-" + time.Now().Format("20060102-150405") + ".log"
+	return filepath.Join(dir, "C-thermal", "logs", name)
+}

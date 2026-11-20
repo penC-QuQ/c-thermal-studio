@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库为 **C-thermal** 热成像相机的 PC 端桌面配套应用（**C-thermal Studio**），使用 **纯 Go + MyGo Native UI**（`github.com/egoist/mygo`、`github.com/egoist/mygo/ui`）开发，零 CGO、零 WebView，提供实时画面预览、设备控制、参数配置、SD 卡相册管理、虚拟串口日志与 UF2 固件升级等功能。当前已落地纯 Go 设备底座，MyGo Native UI 工程尚未初始化。
+本仓库为 **C-thermal** 热成像相机的 PC 端桌面配套应用（**C-thermal Studio**），使用 **纯 Go + MyGo Native UI**（`github.com/egoist/mygo`、`github.com/egoist/mygo/ui`）开发，零 CGO、零 WebView，提供实时画面预览、设备控制、参数配置、SD 卡相册管理、虚拟串口日志与 UF2 固件升级等功能。当前已落地纯 Go 设备底座、MyGo Native UI 主界面（概览、设备屏幕、设置、相册、日志、固件升级）以及基于 Media Foundation 的 UVC 实时热成像预览。
 
 关联固件仓库位于同级目录 `../c-thermal`。
 
@@ -24,17 +24,26 @@
 
 - `AGENTS.md`：本协作与工程规范
 - `ROADMAP.md`：目标定位、技术路线与分阶段计划
-- `go.mod`、`go.sum`：Go 模块定义（仅标准库 + `golang.org/x/sys`）
+- `mygo.json`：MyGo 应用描述（名称、标识、版本、打包输出）
+- `go.mod`、`go.sum`：Go 模块定义（标准库 + `golang.org/x/sys` + MyGo 及其传递依赖）
+- `main.go`：应用入口、窗口创建、菜单与退出清理
+- `resources/`：应用图标等打包资源
 - `internal/`：核心复用库（纯 Go，`CGO_ENABLED=0`）
+  - `internal/app/`：UI 与设备之间的应用层，负责连接状态机、屏幕抓取循环、参数缓存、截图/剪贴板/重启等动作
   - `internal/transport/`：纯 Go WinUSB 底层传输与 EP0 `0x18` 会话心跳
   - `internal/protocol/`：`AA55` 协议编解码、设备客户端、参数与 RGB565→RGBA/PNG 图像解码
   - `internal/uf2/`：`.bin` 转 `.uf2`（含向量表校验）、`C-THERMAL` 卷查找与一键 UF2 升级流程
+  - `internal/flashjob/`：后台 UF2 升级作业与进度日志
+  - `internal/gallery/`：SD 卡热图扫描、32×24 BMP 解码、最近邻放大导出与删除
   - `internal/serial/`：纯 Go Win32 串口枚举、CDC VCP 自动匹配、串口读写/DTR 复位与日志监听
+  - `internal/logview/`：CDC 串口日志会话、环形缓冲、暂停/过滤/导出
+  - `internal/uvc/`：纯 Go Windows Media Foundation 取流、YUY2/NV12/RGB32 解码与 UVC 摄像头枚举
   - `internal/usbsniff/`：USBPcap + tshark 抓包控制、静默 UAC 提权、`AA55`/MSC 事务解码与报告渲染
+  - `internal/ui/common/`：主题、图标与通用卡片/状态控件
+  - `internal/ui/shell/`：窗口外壳、侧边栏导航、状态栏与通知条
+  - `internal/ui/pages/`：按页面拆分的 Native UI 视图（dashboard/screen/camera/gallery/logs/firmware/settings）
 - `bin/`：历史构建产物目录（已写入 `.gitignore`）
 - `build/`：MyGo 桌面打包输出（已写入 `.gitignore`）
-- 后续 MyGo Native UI 规划：
-  - `main.go`、`mygo.json`、`resources/`、`internal/app/`、`internal/ui/`
 
 ## 代码风格
 
@@ -57,6 +66,45 @@
 - **常用命令**：
   - Go 检查与测试：`CGO_ENABLED=0 go build ./...`、`go vet ./...`、`go test ./...`
   - 真机联机测试：`$env:CTHERMAL_LIVE_TEST='1'; go test ./...`（默认跳过需要设备的用例）
+  - MyGo 构建值检查：`go tool mygo vet`
 - **验证标准**：
   - `go vet ./...` 零告警、`go test ./...` 全部通过、`CGO_ENABLED=0 go build ./...` 成功。
   - 联机验证需确认：设备识别与热插拔重连正常、退出应用后设备 USB 图标熄灭、无 `0x86` 管道残留卡死。
+
+### Native UI 自动化调试（MyGo automation）
+
+修改或联调 Native UI 时，优先用 MyGo 的 automation 插件从外部驱动运行中的应用，而不是临时加截图钩子、强杀进程或依赖人工点击。它可以读取窗口元素树、按 `Key` 定位控件、点击/输入/截图，并用 `--settle` 等待界面稳定。
+
+- **安装客户端**（在仓库根目录执行，构建的版本与 `go.mod` 中的 MyGo 一致）：
+  ```powershell
+  go install github.com/egoist/mygo/plugins/automation/cmd/mygo-automation
+  ```
+  若 `%GOPATH%\bin` 不在 `PATH`，使用 `$(go env GOPATH)\bin\mygo-automation.exe`。
+- **构建 e2e 应用**（automation 只链接进 e2e 构建，发布包不包含）：
+  ```powershell
+  $env:CGO_ENABLED='0'
+  go build -tags e2e -o bin\cthermal-studio-e2e.exe .
+  ```
+  插件注册文件为根目录 `automation_e2e.go`（`//go:build e2e`）。
+- **启动并连接**（socket 放在用户临时目录；每个 agent/测试使用独立 `--session`，避免 ref 相互污染）：
+  ```powershell
+  $env:MYGO_AUTOMATION="$env:TEMP\cthermal-studio.sock"
+  .\bin\cthermal-studio-e2e.exe
+  mygo-automation open --socket $env:MYGO_AUTOMATION --session smoke
+  mygo-automation snapshot -i --session smoke
+  ```
+- **常用操作**：
+  ```powershell
+  mygo-automation press key=settings --session smoke
+  mygo-automation wait key=settings-apply --session smoke
+  mygo-automation press key=screen-live --session smoke
+  mygo-automation screenshot "$env:TEMP\screen.png" --session smoke
+  mygo-automation menu 文件 退出 --session smoke
+  ```
+  首次使用先运行 `mygo-automation skills`，查看当前版本的完整命令、选择器、`--settle` 与 diff 语义。
+- **测试纪律**：
+  - 点击优先用 `key=<Key>`（页面/控件已设置 `Key`），不要依赖会随帧变化的 ref。
+  - 页面切换后先 `wait key=...` 等待目标控件出现，不要靠固定 sleep。
+  - 结束用菜单「文件 → 退出」或正常关窗，确保发送 `SESSION_OP_DETACH` 并释放 WinUSB/串口；不要在屏幕抓取途中强杀进程，否则设备可能残留「截屏忙」状态，需要重新插拔。
+  - 自动化测试默认只读：未经明确要求，不点「恢复出厂设置」「开始升级」「删除」，不写固件、不删除 SD 卡文件。
+  - `bin\cthermal-studio-e2e.exe` 仅用于本地调试，不要作为发布产物分发。
