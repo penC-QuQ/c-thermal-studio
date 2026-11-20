@@ -1,0 +1,11 @@
+# 编译输出目录
+bin/
+build/
+dist/
+
+# 本地零散编译产物
+*.exe
+
+# 临时截屏与抓包文件
+screen*.png
+usb_cap_*.pcap
