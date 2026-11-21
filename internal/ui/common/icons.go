@@ -38,4 +38,8 @@ var (
 	IconUpload    = icon(`<path d="M12 21V9"/><path d="m7 14 5-5 5 5"/><path d="M5 3h14"/>`)
 	IconChevron   = icon(`<path d="m9 6 6 6-6 6"/>`)
 	IconDot       = icon(`<circle cx="12" cy="12" r="5" fill="currentColor" stroke="none"/>`)
+	IconMenu      = icon(`<path d="M4 6h16M4 12h16M4 18h16"/>`)
+	IconMinimize  = icon(`<path d="M5 12h14"/>`)
+	IconMaximize  = icon(`<rect x="5" y="5" width="14" height="14" rx="1"/>`)
+	IconRestore   = icon(`<rect x="8" y="8" width="11" height="11" rx="1"/><path d="M5 16V5h11"/>`)
 )

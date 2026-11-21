@@ -79,7 +79,7 @@ func (s *Shell) sidebar(c *ui.Context) {
 	ui.Column(c).Width(216).FillHeight().Gap(10).Padding(14, 12, 14, 12).Shrink(0).
 		Background(t.Background).BorderWidth(0, 1, 0, 0).BorderColor(t.Border).
 		Children(func() {
-			ui.Row(c).Padding(4, 6, 8, 6).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Padding(4, 6, 8, 6).Gap(10).AlignItems(ui.Center).DragWindow().Children(func() {
 				ui.Box(c).Size(30, 30).Radius(9).
 					Gradient(ui.Hex("#f97316"), ui.Hex("#b91c1c"), 135).Center().Children(func() {
 					ui.Icon(c, common.IconThermo).FontSize(18).TextColor(ui.Hex("#ffffff"))
@@ -125,7 +125,7 @@ func (s *Shell) header(c *ui.Context) {
 	t := c.Theme()
 	def := app.PageDefByID(s.app.Page())
 	ui.Row(c).Height(64).Shrink(0).Padding(0, 24).Gap(14).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+		BorderWidth(0, 0, 1, 0).BorderColor(t.Border).DragWindow().Children(func() {
 		ui.Column(c).Gap(1).Children(func() {
 			ui.Text(c, def.Title).FontSize(18).Bold()
 			ui.Text(c, def.Subtitle).FontSize(12).TextColor(t.TextMuted)
@@ -153,6 +153,78 @@ func (s *Shell) header(c *ui.Context) {
 		if st.Error != "" && st.State == app.StateDisconnected {
 			ui.Text(c, "连接失败").FontSize(11).TextColor(t.TextMuted).Tooltip(st.Error)
 		}
+
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			menuBtn := ui.ButtonBase(c).Key("titlebar-menu").Size(30, 30).Radius(6).Center().
+				Cursor(ui.CursorPointer).Label("菜单").Tooltip("应用菜单 (Alt/F10)")
+			if menuBtn.Hovered() {
+				menuBtn = menuBtn.Background(t.Surface)
+			}
+			menuBtn.Children(func() {
+				ui.Icon(c, common.IconMenu).FontSize(16).TextColor(t.Text)
+			})
+			menuBtn.Menu(func(m *ui.Menu) {
+				buildAppUIMenu(s.app, m)
+			})
+
+			w := s.app.Window()
+			maximized := w != nil && w.IsMaximized()
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+				minBtn := ui.ButtonBase(c).Key("win-min").Size(30, 30).Radius(6).Center().
+					Cursor(ui.CursorPointer).Label("最小化").Tooltip("最小化")
+				if minBtn.Hovered() {
+					minBtn = minBtn.Background(t.Surface)
+				}
+				minBtn.Children(func() {
+					ui.Icon(c, common.IconMinimize).FontSize(12).TextColor(t.Text)
+				})
+				if minBtn.Clicked() {
+					if w := s.app.Window(); w != nil {
+						w.Minimize()
+					}
+				}
+
+				maxLabel := "最大化"
+				maxIcon := common.IconMaximize
+				if maximized {
+					maxLabel = "还原"
+					maxIcon = common.IconRestore
+				}
+				maxBtn := ui.ButtonBase(c).Key("win-max").Size(30, 30).Radius(6).Center().
+					Cursor(ui.CursorPointer).Label(maxLabel).Tooltip(maxLabel).MaximizeButton()
+				if maxBtn.Hovered() {
+					maxBtn = maxBtn.Background(t.Surface)
+				}
+				maxBtn.Children(func() {
+					ui.Icon(c, maxIcon).FontSize(12).TextColor(t.Text)
+				})
+				if maxBtn.Clicked() {
+					if w := s.app.Window(); w != nil {
+						w.ToggleMaximize()
+						w.Invalidate()
+					}
+				}
+
+				closeBtn := ui.ButtonBase(c).Key("win-close").Size(30, 30).Radius(6).Center().
+					Cursor(ui.CursorPointer).Label("关闭").Tooltip("关闭")
+				closeHovered := closeBtn.Hovered()
+				if closeHovered {
+					closeBtn = closeBtn.Background(t.Danger)
+				}
+				closeIconColor := t.Text
+				if closeHovered {
+					closeIconColor = ui.Hex("#ffffff")
+				}
+				closeBtn.Children(func() {
+					ui.Icon(c, common.IconClose).FontSize(12).TextColor(closeIconColor)
+				})
+				if closeBtn.Clicked() {
+					if w := s.app.Window(); w != nil {
+						w.Close()
+					}
+				}
+			})
+		})
 	})
 }
 
