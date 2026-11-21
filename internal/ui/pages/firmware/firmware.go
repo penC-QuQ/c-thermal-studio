@@ -56,12 +56,23 @@ func (p *Page) View(c *ui.Context) {
 		p.stopping = false
 	}
 
-	common.PageBody(c, func() {
-		p.statusCard(c, st, volume)
-		p.fileCard(c, snap)
-		p.upgradeCard(c, snap)
-		p.logCard(c, snap)
-		p.bootloaderCard(c, st, volume)
+	ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12).Children(func() {
+		p.statusBar(c, st, volume)
+		ui.Row(c).Grow(1).MinHeight(0).Gap(16).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
+				common.PanelScroll(c, func() {
+					ui.Column(c).FillWidth().Gap(12).Children(func() {
+						common.Muted(c, "升级前确认连接模式、固件版本与升级盘；升级期间请保持 USB 连接，切勿拔线、断电或关闭应用，写入中断可能使设备停留在 Bootloader。")
+						p.fileCard(c, snap)
+						p.upgradeCard(c, snap)
+						p.bootloaderCard(c, st, volume)
+					})
+				})
+			})
+			ui.Column(c).Width(380).FillHeight().MinHeight(0).Children(func() {
+				p.logCard(c, snap)
+			})
+		})
 	})
 
 	ui.Modal(c, &p.rescueOpen, func() {
@@ -69,20 +80,15 @@ func (p *Page) View(c *ui.Context) {
 	})
 }
 
-func (p *Page) statusCard(c *ui.Context, st app.Status, volume string) {
+func (p *Page) statusBar(c *ui.Context, st app.Status, volume string) {
 	t := c.Theme()
-	common.Card(c).Children(func() {
-		common.SectionTitle(c, "设备状态", "升级前确认连接模式、固件版本与升级盘")
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			common.StatusPill(c, st.State.String(), connColor(c, st.State))
-			common.Muted(c, connSummary(st.State))
-		})
-		common.KV(c, "固件版本", dash(st.Version))
-		common.KV(c, "C-THERMAL 盘", volumeDetail(volume, st.State))
+	common.ActionBar(c, func() {
+		common.StatusPill(c, st.State.String(), connColor(c, st.State)).Tooltip(connSummary(st.State))
+		ui.Text(c, "固件版本 "+dash(st.Version)).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		ui.Text(c, "C-THERMAL 盘 "+volumeDetail(volume, st.State)).FontSize(12).TextColor(t.TextMuted).SingleLine()
 		if st.Error != "" {
-			ui.Text(c, st.Error).FontSize(12).TextColor(t.Danger).MaxLines(3)
+			common.StatusPill(c, "设备错误", t.Danger).Tooltip(st.Error)
 		}
-		common.Hint(c, "升级期间请保持 USB 连接，切勿拔线、断电或关闭应用；写入中断可能使设备停留在 Bootloader。")
 	})
 }
 
@@ -282,15 +288,17 @@ func (p *Page) rescueDialog(c *ui.Context) {
 
 func (p *Page) logCard(c *ui.Context, snap flashjob.Snapshot) {
 	p.log.FollowEnd = true
-	common.Card(c).Children(func() {
+	common.Card(c).FillHeight().Children(func() {
 		common.SectionTitle(c, "升级日志", "转换、写入与设备恢复的实时输出")
+		if len(snap.Log) == 0 {
+			ui.Box(c).Grow(1).MinHeight(0).Center().Children(func() {
+				common.Muted(c, "升级开始后显示进度")
+			})
+			return
+		}
 		ui.List(c, &p.log, len(snap.Log), func(i int) {
 			ui.Text(c, snap.Log[i]).Font("monospace").FontSize(11).Padding(3, 0)
-		}).Height(220).Children(func() {
-			if len(snap.Log) == 0 {
-				common.Muted(c, "升级开始后显示进度").Padding(12)
-			}
-		})
+		}).Grow(1).MinHeight(0)
 	})
 }
 

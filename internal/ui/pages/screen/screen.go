@@ -37,14 +37,18 @@ func (p *Page) View(c *ui.Context) {
 	root := ui.Row(c).Fill().AlignItems(ui.Stretch).Padding(20).Gap(18)
 	root.OnUnmount(func() { p.app.Scr.SetWanted(false) })
 	root.Children(func() {
-		ui.Column(c).Grow(1).Gap(12).Children(func() {
+		ui.Column(c).Grow(1).MinHeight(0).Gap(12).Children(func() {
 			p.viewport(c)
 			p.toolbar(c)
 		})
-		ui.Column(c).Width(304).Gap(14).Children(func() {
-			p.remote(c)
-			p.info(c)
-			p.captureSettings(c)
+		ui.Column(c).Width(320).FillHeight().MinHeight(0).Gap(14).Children(func() {
+			common.PanelScroll(c, func() {
+				ui.Column(c).Gap(14).FillWidth().Padding(0, 0, 8, 0).Children(func() {
+					p.remote(c)
+					p.info(c)
+					p.captureSettings(c)
+				})
+			})
 		})
 	})
 
@@ -82,14 +86,14 @@ func (p *Page) shortcuts(c *ui.Context) {
 
 func (p *Page) viewport(c *ui.Context) {
 	t := c.Theme()
-	ui.Box(c).Grow(1).FillWidth().Radius(12).Background(ui.Hex("#0a0a0d")).
+	ui.Box(c).Grow(1).MinHeight(0).FillWidth().Radius(12).Background(t.Surface).
 		Border(1, t.Border).Center().Clip().Children(func() {
 		if bmp := p.app.Bitmap(); bmp != nil {
 			ui.Image(c, bmp).Fill().Fit(ui.Contain)
 		} else {
 			ui.Column(c).Gap(10).Center().Children(func() {
-				ui.Icon(c, common.IconScreen).FontSize(40).TextColor(ui.Hex("#4b4b55"))
-				ui.Text(c, emptyText(p.app.Dev.Status().State)).FontSize(13).TextColor(ui.Hex("#8b8b96"))
+				ui.Icon(c, common.IconScreen).FontSize(40).TextColor(t.TextMuted)
+				ui.Text(c, emptyText(p.app.Dev.Status().State)).FontSize(13).TextColor(t.TextMuted)
 			})
 		}
 	})
@@ -98,32 +102,32 @@ func (p *Page) viewport(c *ui.Context) {
 func (p *Page) toolbar(c *ui.Context) {
 	t := c.Theme()
 	info := p.app.Scr.Info()
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Switch(c.Key("screen-live"), &p.live).Label("实时镜像")
-		ui.Text(c, "实时镜像").FontSize(12).TextColor(t.TextMuted)
-
-		ui.Spacer(c)
-
-		if !info.At.IsZero() {
-			ui.Text(c, fmt.Sprintf("第 %d 帧 · %d ms", info.Seq, info.Duration.Milliseconds())).
-				FontSize(11).TextColor(t.TextMuted)
-		}
-		if info.Error != "" {
-			ui.Icon(c, common.IconAlert).FontSize(13).TextColor(t.Danger).Tooltip(info.Error)
-		}
-
-		if common.IconButton(c, common.IconRefresh, "立即抓取一帧").Key("screen-grab").Clicked() {
-			p.app.Scr.GrabOnce()
-		}
-		if common.ToolButton(c, common.IconSave, "保存").Key("screen-save").Clicked() {
-			p.app.SaveScreenshot(p.app.DefaultScreenshotPath())
-		}
-		if common.ToolButton(c, common.IconCopy, "复制").Key("screen-copy").Clicked() {
-			p.app.CopyScreenshot()
-		}
-		if common.ToolButton(c, common.IconFolder, "另存为").Key("screen-save-as").Clicked() {
-			p.app.SaveScreenshotWithDialog()
-		}
+	ui.Column(c).Shrink(0).Gap(8).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Switch(c.Key("screen-live"), &p.live).Label("实时镜像")
+			ui.Text(c, "实时镜像").FontSize(12).TextColor(t.TextMuted)
+			if !info.At.IsZero() {
+				ui.Text(c, fmt.Sprintf("第 %d 帧 · %d ms", info.Seq, info.Duration.Milliseconds())).
+					FontSize(11).TextColor(t.TextMuted)
+			}
+			if info.Error != "" {
+				ui.Icon(c, common.IconAlert).FontSize(13).TextColor(t.Danger).Tooltip(info.Error)
+			}
+		})
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			if common.IconButton(c, common.IconRefresh, "立即抓取一帧").Key("screen-grab").Clicked() {
+				p.app.Scr.GrabOnce()
+			}
+			if common.ToolButton(c, common.IconSave, "保存").Key("screen-save").Clicked() {
+				p.app.SaveScreenshot(p.app.DefaultScreenshotPath())
+			}
+			if common.ToolButton(c, common.IconCopy, "复制").Key("screen-copy").Clicked() {
+				p.app.CopyScreenshot()
+			}
+			if common.ToolButton(c, common.IconFolder, "另存为").Key("screen-save-as").Clicked() {
+				p.app.SaveScreenshotWithDialog()
+			}
+		})
 	})
 }
 

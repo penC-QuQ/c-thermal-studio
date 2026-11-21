@@ -35,6 +35,19 @@ func TestShellBuildsEveryPage(t *testing.T) {
 	}
 }
 
+func TestShellEveryPageFitsMinimumWindow(t *testing.T) {
+	a, sh := newTestShell(t)
+	tt := ui.NewTester(sh.View, 1000, 680)
+
+	for _, page := range app.Pages {
+		a.SetPage(page.ID)
+		tt.Frame()
+		if !tt.HasText(page.Title) {
+			t.Errorf("最小窗口下页面 %s 未显示标题 %q", page.ID, page.Title)
+		}
+	}
+}
+
 func TestShellTitleBarControls(t *testing.T) {
 	a, sh := newTestShell(t)
 	tt := ui.NewTester(sh.View, 1240, 820)

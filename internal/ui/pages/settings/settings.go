@@ -17,9 +17,21 @@ var styleLabels = []string{"铁红", "彩虹", "白热", "黑热"}
 // 顺序与 protocol.FPSLevel 常量一致。
 var fpsLabels = []string{"0.5 Hz", "1 Hz", "2 Hz", "4 Hz", "8 Hz", "16 Hz", "32 Hz", "64 Hz"}
 
+var settingsSections = []string{"设备与外观", "画面叠加", "成像", "传感器", "时间与维护"}
+
+var settingsNavKeys = []string{
+	"settings-nav-device",
+	"settings-nav-overlay",
+	"settings-nav-imaging",
+	"settings-nav-sensor",
+	"settings-nav-maintenance",
+}
+
 type Page struct {
 	app   *app.App
 	prefs *prefs.Store
+
+	section int
 
 	lastSeq uint64
 
@@ -63,18 +75,29 @@ func (p *Page) View(c *ui.Context) {
 	online := p.app.Dev.Online()
 	editing := online && snap.Loaded
 
-	common.PageBody(c, func() {
-		p.deviceCard(c, snap, online)
-		p.appearanceCard(c)
-		ui.Row(c).Gap(16).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Grow(1).Basis(0).Gap(16).Children(func() {
-				p.overlayCard(c, editing)
-				p.imagingCard(c, editing)
-			})
-			ui.Column(c).Grow(1).Basis(0).Gap(16).Children(func() {
-				p.sensorCard(c, editing)
-				p.clockCard(c, snap, online)
-				p.dangerCard(c, online)
+	ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12).Children(func() {
+		p.actionBar(c, snap, online, editing)
+		ui.Row(c).Grow(1).MinHeight(0).Gap(16).AlignItems(ui.Stretch).Children(func() {
+			p.navColumn(c)
+			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
+				common.PanelScroll(c, func() {
+					ui.Column(c).FillWidth().Gap(12).Children(func() {
+						switch p.section {
+						case 1:
+							p.overlayCard(c, editing)
+						case 2:
+							p.imagingCard(c, editing)
+						case 3:
+							p.sensorCard(c, editing)
+						case 4:
+							p.clockCard(c, snap, online)
+							p.dangerCard(c, online)
+						default:
+							p.deviceCard(c, snap, online)
+							p.appearanceCard(c)
+						}
+					})
+				})
 			})
 		})
 	})
@@ -84,6 +107,43 @@ func (p *Page) View(c *ui.Context) {
 		"取消", "恢复出厂设置") == 1 {
 		p.app.RestoreDefaults()
 	}
+}
+
+func (p *Page) actionBar(c *ui.Context, snap app.SettingsSnapshot, online, editing bool) {
+	t := c.Theme()
+	st := p.app.Dev.Status()
+	common.ActionBar(c, func() {
+		common.StatusPill(c, st.State.String(), statusColor(c, st.State))
+		ui.Text(c, "固件版本 "+dash(st.Version)).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		ui.Text(c, "分辨率 "+resolution(st)).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		ui.Text(c, "参数读取 "+snapshotAge(snap)).FontSize(12).TextColor(t.TextMuted).SingleLine()
+		ui.Spacer(c)
+		if ui.Button(c, "重新读取").Key("settings-reload").Disabled(!online).Clicked() {
+			p.app.Dev.RefreshSettings()
+			p.app.Notify(app.NoticeInfo, "正在重新读取设备参数…")
+		}
+		if ui.PrimaryButton(c, "应用").Key("settings-apply").Disabled(!editing).Clicked() {
+			p.apply()
+		}
+	})
+}
+
+func (p *Page) navColumn(c *ui.Context) {
+	t := c.Theme()
+	ui.Column(c).Width(150).Shrink(0).Gap(6).Children(func() {
+		for i, label := range settingsSections {
+			btn := ui.Button(c, label).Key(settingsNavKeys[i]).FillWidth().Height(34).
+				Justify(ui.Start).Padding(6, 10)
+			if p.section == i {
+				btn = btn.Background(t.SurfaceHover)
+			} else {
+				btn = btn.TextColor(t.TextMuted)
+			}
+			if btn.Clicked() {
+				p.section = i
+			}
+		}
+	})
 }
 
 func (p *Page) load(s protocol.Settings) {

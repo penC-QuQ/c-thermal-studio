@@ -21,7 +21,8 @@ const (
 	seriesCapacity = 600
 	seriesWindow   = 60 * time.Second
 
-	staleHint = "设备当前未采样，请在设备上返回热成像页面"
+	staleHint    = "设备当前未采样，请在设备上返回热成像页面"
+	viewportHint = "十字线：悬停像素 · MAX / MIN / C：最高 / 最低 / 中心 · 拖拽范围会钳制在 32×24 网格内"
 )
 
 const (
@@ -331,39 +332,39 @@ func (p *Page) ageText() string {
 }
 
 func (p *Page) body(c *ui.Context) {
-	common.PageBody(c, func() {
+	ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12).Children(func() {
 		p.toolbar(c)
-		p.banner(c)
-		ui.Row(c).Gap(16).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Grow(1).Basis(0).Gap(14).Children(func() {
+		ui.Row(c).Grow(1).MinHeight(0).Gap(16).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 				p.viewportCard(c)
 			})
-			ui.Column(c).Width(320).Gap(14).Children(func() {
-				p.infoCard(c)
+			ui.Column(c).Width(320).FillHeight().MinHeight(0).Gap(12).Children(func() {
+				p.exportBar(c)
+				common.PanelScroll(c, func() {
+					ui.Column(c).Gap(12).FillWidth().Padding(0, 0, 8, 0).Children(func() {
+						p.infoCard(c)
+						p.histogramCard(c)
+						p.seriesCard(c)
+					})
+				})
 			})
-		})
-		ui.Row(c).Gap(16).AlignItems(ui.Start).Children(func() {
-			p.histogramCard(c)
-			p.seriesCard(c)
 		})
 	})
 }
 
 func (p *Page) toolbar(c *ui.Context) {
 	t := c.Theme()
-	ui.Column(c).Padding(12, 14).Gap(10).Radius(10).
+	ui.Column(c).Shrink(0).Padding(12, 14).Gap(10).Radius(10).
 		Background(t.Surface).Border(1, t.Border).Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Icon(c, common.IconAnalysis).FontSize(18).TextColor(t.Accent)
-			ui.Column(c).Gap(2).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
 				ui.Text(c, "测温分析").FontSize(15).Bold()
-				ui.Text(c, "768 点温度矩阵 · 区域统计 · 温度曲线").FontSize(11).TextColor(t.TextMuted)
+				p.toolbarStatus(c)
 			})
-			ui.Spacer(c)
 			toolGroup(c, "实时分析", func() {
 				p.liveSwitch(c)
 			})
-
 			toolGroup(c, "采样间隔", func() {
 				seg := ui.Segmented(c.Key(p.k(keyInterval)), &p.interval, intervalLabels...).
 					Label("采样间隔")
@@ -374,24 +375,6 @@ func (p *Page) toolbar(c *ui.Context) {
 			})
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-			frameDisabled := exportDisabled(p.frame != nil, p.online(), p.busy)
-			seriesDisabled := exportDisabled(p.series.Len() > 0, p.online(), p.busy)
-			btn := ui.PrimaryButton(c.Key(p.k(keyExportFrame)), "导出当前帧 CSV")
-			btn.Disabled(frameDisabled)
-			btn.OnClick(p.exportFrame)
-			btn = ui.Button(c.Key(p.k(keyExportSeries)), "导出曲线 CSV")
-			btn.Disabled(seriesDisabled)
-			btn.OnClick(p.exportSeries)
-			btn = ui.Button(c.Key(p.k(keyExportReport)), "保存分析报告")
-			btn.Disabled(exportDisabled(p.frame != nil, p.online(), p.busy))
-			btn.OnClick(p.exportReport)
-			ui.Spacer(c)
-			if p.busy {
-				ui.Spinner(c)
-				ui.Text(c, p.busyNote).FontSize(11).TextColor(t.TextMuted)
-			}
-		})
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Wrap().Children(func() {
 			toolGroup(c, "调色板", func() {
 				ui.Segmented(c.Key(p.k(keyPalette)), &p.palette,
 					thermal.PaletteIron.String(), thermal.PaletteRainbow.String(),
@@ -405,12 +388,12 @@ func (p *Page) toolbar(c *ui.Context) {
 			if p.spanMode == 1 {
 				toolGroup(c, "下限", func() {
 					ui.Slider(c.Key(p.k(keySpanMin)), &p.manualMin, -20, 160).
-						Width(110).Label("色阶下限")
+						Width(68).Label("色阶下限")
 					ui.Text(c, fmt.Sprintf("%.1f", p.manualMin)).FontSize(11).TextColor(t.TextMuted)
 				})
 				toolGroup(c, "上限", func() {
 					ui.Slider(c.Key(p.k(keySpanMax)), &p.manualMax, -20, 160).
-						Width(110).Label("色阶上限")
+						Width(68).Label("色阶上限")
 					ui.Text(c, fmt.Sprintf("%.1f", p.manualMax)).FontSize(11).TextColor(t.TextMuted)
 				})
 			} else if p.frame != nil {
@@ -418,11 +401,11 @@ func (p *Page) toolbar(c *ui.Context) {
 				ui.Text(c, fmt.Sprintf("当前 %.1f ~ %.1f °C", span.Min, span.Max)).
 					FontSize(11).TextColor(t.TextMuted)
 			}
-		})
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Wrap().Children(func() {
 			toolGroup(c, "测量模式", func() {
 				ui.Segmented(c.Key(p.k(keyMode)), &p.mode, modeLabels...).Label("测量模式")
 			})
+		})
+		ui.Row(c).Gap(14).AlignItems(ui.Center).Wrap().Children(func() {
 			toolGroup(c, "等温线", func() {
 				iso := ui.Switch(c.Key(p.k(keyIsotherm)), &p.isotherm).Label("等温线")
 				iso.Disabled(p.frame == nil)
@@ -435,18 +418,50 @@ func (p *Page) toolbar(c *ui.Context) {
 					FontSize(11).TextColor(t.TextMuted)
 			})
 		})
-		if p.errText != "" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, common.IconAlert).FontSize(14).TextColor(t.Danger)
-				ui.Text(c, p.errText).FontSize(12).TextColor(t.Danger).Grow(1)
-			})
-		} else if p.note != "" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, common.IconCheck).FontSize(14).TextColor(t.Success)
-				ui.Text(c, p.note).FontSize(12).TextColor(t.Success).Grow(1).SingleLine()
-			})
-		}
 	})
+}
+
+func (p *Page) exportBar(c *ui.Context) {
+	t := c.Theme()
+	ui.Column(c).Shrink(0).Height(112).Padding(12).Gap(8).Radius(10).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			frameDisabled := exportDisabled(p.frame != nil, p.online(), p.busy)
+			seriesDisabled := exportDisabled(p.series.Len() > 0, p.online(), p.busy)
+			btn := ui.PrimaryButton(c.Key(p.k(keyExportFrame)), "导出当前帧 CSV")
+			btn.Disabled(frameDisabled)
+			btn.OnClick(p.exportFrame)
+			btn = ui.Button(c.Key(p.k(keyExportSeries)), "导出曲线 CSV")
+			btn.Disabled(seriesDisabled)
+			btn.OnClick(p.exportSeries)
+			btn = ui.Button(c.Key(p.k(keyExportReport)), "保存分析报告")
+			btn.Disabled(exportDisabled(p.frame != nil, p.online(), p.busy))
+			btn.OnClick(p.exportReport)
+		})
+	})
+}
+
+func (p *Page) toolbarStatus(c *ui.Context) {
+	t := c.Theme()
+	switch {
+	case p.errText != "":
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, common.IconAlert).FontSize(12).TextColor(t.Danger)
+			ui.Text(c, p.errText).FontSize(11).TextColor(t.Danger).SingleLine()
+		})
+	case p.note != "":
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, common.IconCheck).FontSize(12).TextColor(t.Success)
+			ui.Text(c, p.note).FontSize(11).TextColor(t.Success).SingleLine()
+		})
+	case p.busy:
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Spinner(c)
+			ui.Text(c, p.busyNote).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+	default:
+		ui.Text(c, "768 点温度矩阵 · 区域统计 · 温度曲线").FontSize(11).TextColor(t.TextMuted).SingleLine()
+	}
 }
 
 func (p *Page) applyLive() {
@@ -460,7 +475,7 @@ func (p *Page) applyLive() {
 
 func toolGroup(c *ui.Context, label string, build func()) {
 	ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, label).FontSize(12).TextColor(c.Theme().TextMuted)
+		ui.Text(c, label).FontSize(12).TextColor(c.Theme().TextMuted).SingleLine().Shrink(0)
 		build()
 	})
 }
@@ -517,29 +532,36 @@ func (p *Page) banner(c *ui.Context) {
 
 func banner(c *ui.Context, svg *ui.SVG, title, desc string, color ui.Color) {
 	t := c.Theme()
-	ui.Row(c).Gap(12).Padding(10, 14).Radius(8).AlignItems(ui.Center).
+	ui.Row(c).Absolute().Left(12).Right(12).Bottom(12).IgnoreInput(true).
+		Gap(10).Padding(8, 12).Radius(8).AlignItems(ui.Center).
 		Background(t.Surface).Border(1, t.Border).Children(func() {
-		ui.Icon(c, svg).FontSize(17).TextColor(color)
-		ui.Column(c).Gap(2).Grow(1).Children(func() {
-			ui.Text(c, title).FontSize(13).Bold().TextColor(color)
-			ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted)
+		ui.Icon(c, svg).FontSize(15).TextColor(color)
+		ui.Column(c).Gap(1).Grow(1).Children(func() {
+			ui.Text(c, title).FontSize(12).Bold().TextColor(color).SingleLine()
+			ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
 	})
 }
 
 func (p *Page) viewportCard(c *ui.Context) {
-	common.Card(c).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			common.SectionTitle(c, "实时温度矩阵", "悬停读取像素温度，拖拽建立矩形区域或线段剖面")
-			ui.Spacer(c)
-			common.StatusPill(c, p.viewportStatus(), p.viewportStatusColor(c))
+	t := c.Theme()
+	common.Card(c).Grow(1).MinHeight(0).Children(func() {
+		ui.Row(c).Shrink(0).Gap(10).AlignItems(ui.Center).Children(func() {
+			desc := "悬停读取像素温度，拖拽建立矩形区域或线段剖面"
+			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, "实时温度矩阵").FontSize(15).Bold()
+				ui.Text(c, desc).FontSize(12).TextColor(t.TextMuted).MaxLines(1).Tooltip(desc)
+			})
+			common.StatusPill(c, p.viewportStatus(), p.viewportStatusColor(c)).Shrink(0)
 		})
 		p.viewport(c)
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Wrap().Children(func() {
-			common.Muted(c, "十字线：悬停像素")
-			common.Muted(c, "MAX / MIN / C：最高 / 最低 / 中心")
-			common.Muted(c, "拖拽范围会钳制在 32×24 网格内")
-		})
+		if _, h := c.Size(); h >= 780 {
+			ui.Row(c).Shrink(0).Gap(14).AlignItems(ui.Center).Wrap().Children(func() {
+				common.Muted(c, "十字线：悬停像素")
+				common.Muted(c, "MAX / MIN / C：最高 / 最低 / 中心")
+				common.Muted(c, "拖拽范围会钳制在 32×24 网格内")
+			})
+		}
 	})
 }
 
@@ -576,9 +598,13 @@ func (p *Page) viewportStatusColor(c *ui.Context) ui.Color {
 
 func (p *Page) viewport(c *ui.Context) {
 	t := c.Theme()
-	box := ui.Box(c).Key(p.k(keyViewport)).FillWidth().AspectRatio(4.0/3.0).Radius(10).
-		Background(ui.Hex("#0a0a0d")).Border(1, t.Border).Clip().
-		Cursor(ui.CursorCrosshair).Tooltip("悬停读取温度 · 拖拽建立测量区域")
+	bg := ui.Hex("#0a0a0d")
+	if p.bmp != nil {
+		bg = t.Surface
+	}
+	box := ui.Box(c).Key(p.k(keyViewport)).Grow(1).MinHeight(0).FillWidth().Radius(10).
+		Background(bg).Border(1, t.Border).Clip().
+		Cursor(ui.CursorCrosshair).Tooltip("悬停读取温度 · 拖拽建立测量区域 · " + viewportHint)
 	box.Draw(func(pr *ui.Painter, r ui.Rect) {
 		p.viewW, p.viewH = r.W, r.H
 		p.drawViewport(pr, r)
@@ -586,9 +612,9 @@ func (p *Page) viewport(c *ui.Context) {
 	box.HandleInput(func(ev ui.InputEvent) bool {
 		return p.viewportInput(ev)
 	})
-	if p.bmp == nil {
-		box.Children(func() {
-			ui.Column(c).Gap(10).Center().Padding(20).Children(func() {
+	box.Children(func() {
+		if p.bmp == nil {
+			ui.Column(c).Fill().Gap(10).Center().Padding(20).Children(func() {
 				ui.Icon(c, common.IconAnalysis).FontSize(40).TextColor(ui.Hex("#4b4b55"))
 				ui.Text(c, p.emptyText()).FontSize(13).TextColor(ui.Hex("#8b8b96")).
 					TextAlign(ui.Center).MaxWidth(420)
@@ -596,8 +622,9 @@ func (p *Page) viewport(c *ui.Context) {
 					ui.Spinner(c)
 				}
 			})
-		})
-	}
+		}
+		p.banner(c)
+	})
 	if x, y, over := box.PointerPosition(); over && p.viewW > 0 && p.viewH > 0 {
 		if pt, ok := pointToGrid(x, y, p.viewW, p.viewH); ok {
 			p.hover, p.hoverOK = pt, true
@@ -730,19 +757,30 @@ func (p *Page) lineLine() string {
 
 func (p *Page) histogramCard(c *ui.Context) {
 	t := c.Theme()
-	common.Card(c).Grow(1).Basis(0).Children(func() {
-		common.SectionTitle(c, "温度直方图", "按当前色阶范围统计 768 个像素")
+	ui.Column(c).Height(190).Shrink(0).Padding(4, 12).Gap(6).Radius(12).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		ui.Column(c).Shrink(0).Gap(2).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "温度直方图").FontSize(13).Bold()
+				ui.Spacer(c)
+				if p.frame != nil {
+					span := p.currentSpan()
+					ui.Text(c, fmt.Sprintf("%s ~ %s · 32 桶", formatTemp(span.Min), formatTemp(span.Max))).
+						FontSize(11).TextColor(t.TextMuted).SingleLine()
+				}
+			})
+			ui.Text(c, "按当前色阶范围统计 768 个像素").FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+		box := ui.Box(c).Grow(1).MinHeight(0).Background(t.Background).
+			Border(1, t.Border).Radius(8)
 		if p.frame == nil {
-			ui.Column(c).Height(150).Center().Children(func() {
-				ui.Text(c, "等待热成像帧后显示温度分布").FontSize(12).TextColor(t.TextMuted)
+			box.Children(func() {
+				ui.Column(c).Fill().Center().Children(func() {
+					ui.Text(c, "等待热成像帧后显示温度分布").FontSize(11).TextColor(t.TextMuted)
+				})
 			})
 			return
 		}
-		span := p.currentSpan()
-		ui.Text(c, fmt.Sprintf("%s ~ %s · 32 桶", formatTemp(span.Min), formatTemp(span.Max))).
-			FontSize(11).TextColor(t.TextMuted)
-		box := ui.Box(c).FillWidth().Height(150).Background(t.Background).
-			Border(1, t.Border).Radius(8)
 		box.Draw(func(pr *ui.Painter, r ui.Rect) {
 			p.drawHistogram(pr, r)
 		})
@@ -751,23 +789,29 @@ func (p *Page) histogramCard(c *ui.Context) {
 
 func (p *Page) seriesCard(c *ui.Context) {
 	t := c.Theme()
-	common.Card(c).Grow(1).Basis(0).Children(func() {
-		common.SectionTitle(c, "温度曲线", "最近 60 秒 · 最高 / 最低 / 中心")
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
+	ui.Column(c).Height(190).Shrink(0).Padding(4, 12).Gap(6).Radius(12).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		ui.Column(c).Shrink(0).Gap(2).Children(func() {
+			ui.Text(c, "温度曲线").FontSize(13).Bold()
+			ui.Text(c, "最近 60 秒 · 最高 / 最低 / 中心").FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+		ui.Row(c).Shrink(0).Gap(12).AlignItems(ui.Center).Children(func() {
 			legend(c, ui.Hex("#f97316"), "最高")
 			legend(c, ui.Hex("#60a5fa"), "最低")
 			legend(c, ui.Hex("#22c55e"), "中心")
 			ui.Spacer(c)
 			ui.Text(c, fmt.Sprintf("%d 个采样", p.series.Len())).FontSize(11).TextColor(t.TextMuted)
 		})
+		box := ui.Box(c).Grow(1).MinHeight(0).Background(t.Background).
+			Border(1, t.Border).Radius(8)
 		if p.series.Len() == 0 {
-			ui.Column(c).Height(150).Center().Children(func() {
-				ui.Text(c, "等待热成像帧后显示温度曲线").FontSize(12).TextColor(t.TextMuted)
+			box.Children(func() {
+				ui.Column(c).Fill().Center().Children(func() {
+					ui.Text(c, "等待热成像帧后显示温度曲线").FontSize(11).TextColor(t.TextMuted)
+				})
 			})
 			return
 		}
-		box := ui.Box(c).FillWidth().Height(150).Background(t.Background).
-			Border(1, t.Border).Radius(8)
 		box.Draw(func(pr *ui.Painter, r ui.Rect) {
 			p.drawSeries(pr, r)
 		})

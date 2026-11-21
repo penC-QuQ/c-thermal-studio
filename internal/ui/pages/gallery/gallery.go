@@ -103,23 +103,25 @@ func (p *Page) View(c *ui.Context) {
 		p.detect()
 	}
 
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Padding(20).Gap(16).Children(func() {
-		ui.Column(c).Grow(1).Gap(14).Children(func() {
-			p.toolbar(c)
-			if p.scanErr == "" && len(p.items) > 0 {
-				p.selectionBar(c)
-			}
-			p.content(c)
-		})
-		ui.Column(c).Width(320).FillHeight().Gap(10).Children(func() {
-			ui.Segmented(c.Key("gallery-side-mode"), &p.sideMode, "详情", "批量操作").FillEqually().Label("右侧面板")
-			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					if p.sideMode == 1 {
-						p.batchCard(c)
-					} else {
-						p.detail(c)
-					}
+	ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12).Children(func() {
+		ui.Row(c).Grow(1).MinHeight(0).Gap(16).AlignItems(ui.Stretch).Children(func() {
+			ui.Column(c).Grow(1).MinHeight(0).Gap(10).Children(func() {
+				p.toolbar(c)
+				if p.selection.Len() > 0 {
+					p.selectionBar(c)
+				}
+				p.content(c)
+			})
+			ui.Column(c).Width(320).FillHeight().MinHeight(0).Gap(10).Children(func() {
+				ui.Segmented(c.Key("gallery-side-mode"), &p.sideMode, "详情", "批量操作").FillEqually().Label("右侧面板")
+				common.PanelScroll(c, func() {
+					ui.Column(c).FillWidth().Padding(0, 0, 8, 0).Children(func() {
+						if p.sideMode == 1 {
+							p.batchCard(c)
+						} else {
+							p.detail(c)
+						}
+					})
 				})
 			})
 		})
@@ -298,45 +300,45 @@ func (p *Page) thumb(item gal.Item) (*ui.Bitmap, string) {
 
 func (p *Page) toolbar(c *ui.Context) {
 	t := c.Theme()
-	ui.Column(c).Padding(12, 14).Gap(10).Radius(10).
+	ui.Column(c).Shrink(0).Padding(10, 12).Gap(8).Radius(10).
 		Background(t.Surface).Border(1, t.Border).Children(func() {
-		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, common.IconSDCard).FontSize(18).TextColor(t.Accent)
 
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "相册根目录").FontSize(11).TextColor(t.TextMuted)
+					ui.Text(c, "相册根目录").FontSize(11).TextColor(t.TextMuted).Shrink(0)
 					if p.root != "" {
-						ui.Text(c, p.root).Font("monospace").FontSize(13).Bold()
+						ui.Text(c, p.root).Font("monospace").FontSize(12).Bold().
+							Grow(1).SingleLine().Tooltip(p.root)
 						common.StatusPill(c, "可移动磁盘", t.Success)
 					} else {
-						ui.Text(c, "未检测到设备 SD 卡").FontSize(13).Bold().TextColor(t.Danger)
+						ui.Text(c, "未检测到设备 SD 卡").FontSize(12).Bold().TextColor(t.Danger)
 					}
 				})
-				ui.Text(c, p.subtitle()).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				ui.Text(c, p.subtitle()).FontSize(11).TextColor(t.TextMuted).
+					SingleLine().Tooltip(p.subtitle())
 			})
+		})
 
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			if len(p.roots) > 0 {
 				if p.choice == "" {
 					p.choice = p.roots[0]
 				}
-				sel := ui.Select(c, &p.choice, p.roots).Width(90)
+				sel := ui.Select(c, &p.choice, p.roots).Grow(1).MinWidth(120)
 				sel.Label("相册根目录").Tooltip("选择其他可移动磁盘")
 				sel.Disabled(p.busy)
 				if sel.Changed() && p.choice != "" {
 					p.scanRoot(p.choice, "")
 				}
 			}
-		})
-
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Spacer(c)
-			rescan := common.ToolButton(c, common.IconRefresh, "重新扫描").Key("gallery-refresh")
+			rescan := common.ToolButton(c, common.IconRefresh, "重新扫描").Key("gallery-refresh").Shrink(0)
 			rescan.Disabled(p.busy)
 			if rescan.Clicked() {
 				p.refresh()
 			}
-			open := common.ToolButton(c, common.IconFolder, "打开文件夹").Key("gallery-open")
+			open := common.ToolButton(c, common.IconFolder, "打开文件夹").Key("gallery-open").Shrink(0)
 			if p.root == "" {
 				open.Disabled(true)
 			} else if open.Clicked() {
@@ -360,7 +362,7 @@ func (p *Page) subtitle() string {
 func (p *Page) selectionBar(c *ui.Context) {
 	t := c.Theme()
 	selected := p.selection.Len()
-	ui.Row(c).Padding(8, 12).Gap(10).AlignItems(ui.Center).Radius(8).
+	ui.Row(c).Shrink(0).Padding(8, 12).Gap(8).AlignItems(ui.Center).Wrap().Radius(8).
 		Background(t.Surface).Border(1, t.Border).Children(func() {
 		ui.Icon(c, common.IconImage).FontSize(14).TextColor(t.Accent)
 		ui.Text(c, fmt.Sprintf("已选择 %d / %d 张", selected, len(p.items))).
@@ -384,8 +386,6 @@ func (p *Page) selectionBar(c *ui.Context) {
 		if batch.Clicked() {
 			p.sideMode = 1
 		}
-
-		ui.Spacer(c)
 	})
 }
 
@@ -404,17 +404,9 @@ func (p *Page) content(c *ui.Context) {
 
 func (p *Page) emptyState(c *ui.Context, svg *ui.SVG, title, desc, action string, fn func()) {
 	t := c.Theme()
-	ui.Box(c).Grow(1).FillWidth().Radius(12).Background(t.Surface).
+	ui.Box(c).Grow(1).MinHeight(0).FillWidth().Radius(12).Background(t.Surface).
 		Border(1, t.Border).Children(func() {
-		common.EmptyState(c, svg, title, desc)
-		if action == "" {
-			return
-		}
-		btn := ui.PrimaryButton(c, action).Padding(7, 20).
-			Attach(ui.AnchorCenter, ui.AnchorCenter).Top(82)
-		if btn.Clicked() {
-			fn()
-		}
+		common.EmptyStateAction(c, svg, title, desc, action, fn)
 	})
 }
 
@@ -440,16 +432,16 @@ func (p *Page) gridView(c *ui.Context) {
 		bmp, decodeErr := p.thumb(item)
 		ui.Column(c).Fill().Gap(4).Children(func() {
 			if bmp != nil {
-				ui.Image(c, bmp).Fit(ui.Contain).Grow(1)
+				ui.Image(c, bmp).Fit(ui.Contain).Grow(1).Clip().Tooltip(item.Name)
 			} else {
 				ui.Box(c).Grow(1).Center().Tooltip(decodeErr).Children(func() {
 					ui.Icon(c, common.IconAlert).FontSize(20).TextColor(t.Danger)
 				})
 			}
-			ui.Text(c, item.Name).FontSize(10).SingleLine().
+			ui.Text(c, item.Name).FontSize(10).SingleLine().Tooltip(item.Name).
 				TextAlign(ui.Center).TextColor(t.TextMuted)
 		})
-	}).Grow(1)
+	}).Grow(1).MinHeight(0)
 }
 
 func (p *Page) detail(c *ui.Context) {
@@ -556,6 +548,22 @@ func (p *Page) batchCard(c *ui.Context) {
 
 	common.Card(c).Children(func() {
 		common.SectionTitle(c, "批量导出与原图归档", "多选后批量导出 PNG/JPG，或复制 SD 卡原始 BMP")
+
+		if selected == 0 {
+			ui.Row(c).Gap(8).Children(func() {
+				all := ui.Button(c, "全选").Key("gallery-select-all").Grow(1).Padding(5, 10)
+				all.Disabled(busy || total == 0)
+				if all.Clicked() {
+					p.selectAll()
+				}
+
+				clearBtn := ui.Button(c, "清除选择").Key("gallery-select-clear").Grow(1).Padding(5, 10)
+				clearBtn.Disabled(true)
+				if clearBtn.Clicked() {
+					p.selection.Clear()
+				}
+			})
+		}
 
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "格式").FontSize(12).TextColor(t.TextMuted).Width(44)

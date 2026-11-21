@@ -24,9 +24,10 @@ const (
 )
 
 type logRow struct {
-	at   string
-	text string
-	key  string
+	at    string
+	text  string
+	key   string
+	level logview.Level
 }
 
 var levelOptions = []string{allLevels, "信息", "警告", "错误"}
@@ -64,7 +65,7 @@ func New(a *app.App) *Page {
 func (p *Page) View(c *ui.Context) {
 	p.applyFilter(p.session.Lines())
 
-	root := ui.Column(c).Fill().Padding(20).Gap(12)
+	root := ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12)
 	root.OnUnmount(p.session.Stop)
 	root.Children(func() {
 		p.toolbar(c)
@@ -84,9 +85,9 @@ func (p *Page) toolbar(c *ui.Context) {
 	info := p.session.Info()
 	paused := info.Running && info.Paused
 
-	ui.Column(c).Padding(12).Gap(10).Radius(12).
+	ui.Column(c).Shrink(0).Padding(12).Gap(10).Radius(12).
 		Background(t.Surface).Border(1, t.Border).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Text(c, "端口").FontSize(12).TextColor(t.TextMuted)
 
 			sel := ui.Select(c.Key("logs-port"), &p.portChoice, p.portOptions).
@@ -101,8 +102,6 @@ func (p *Page) toolbar(c *ui.Context) {
 				}
 				c.Invalidate()
 			}
-
-			ui.Spacer(c)
 
 			if info.Running {
 				if ui.Button(c, "停止监视").Key("logs-toggle").Clicked() {
@@ -152,50 +151,52 @@ func (p *Page) toolbar(c *ui.Context) {
 func (p *Page) statusRow(c *ui.Context, info logview.Info, paused bool) {
 	t := c.Theme()
 
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		level := ui.Select(c.Key("logs-level"), &p.levelChoice, levelOptions).
-			Width(120).Label("日志级别")
-		if level.Changed() {
-			p.applyFilter(p.session.Lines())
-			p.list = ui.ListState{}
-		}
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			level := ui.Select(c.Key("logs-level"), &p.levelChoice, levelOptions).
+				Width(120).Label("日志级别")
+			if level.Changed() {
+				p.applyFilter(p.session.Lines())
+				p.list = ui.ListState{}
+			}
 
-		field := ui.SearchField(c.Key("logs-search"), &p.filter).
-			Placeholder("过滤日志关键字（不区分大小写）").
-			Label("过滤串口日志").Grow(1).MaxWidth(420)
-		if field.Changed() {
-			p.applyFilter(p.session.Lines())
-			p.list = ui.ListState{}
-		}
+			field := ui.SearchField(c.Key("logs-search"), &p.filter).
+				Placeholder("过滤日志关键字（不区分大小写）").
+				Label("过滤串口日志").Grow(1).MaxWidth(420)
+			if field.Changed() {
+				p.applyFilter(p.session.Lines())
+				p.list = ui.ListState{}
+			}
 
-		ui.Spacer(c)
+			if errText := p.errorText(info); errText != "" {
+				ui.Text(c, errText).FontSize(12).TextColor(t.Danger).
+					MaxLines(1).MaxWidth(320).Tooltip(errText)
+			}
+		})
 
-		label := "已停止"
-		color := t.TextMuted
-		if info.Running {
-			label = "运行中"
-			color = t.Success
-		}
-		if paused {
-			label = "已暂停"
-			color = t.Warning
-		}
-		common.StatusPill(c, label, color)
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+			label := "已停止"
+			color := t.TextMuted
+			if info.Running {
+				label = "运行中"
+				color = t.Success
+			}
+			if paused {
+				label = "已暂停"
+				color = t.Warning
+			}
+			common.StatusPill(c, label, color)
 
-		port := info.Port
-		if port == "" {
-			port = "—"
-		}
-		common.Muted(c, "端口 "+port)
-		common.Muted(c, fmt.Sprintf("累计 %d 行", info.Total))
-		if p.filterActive() {
-			common.Muted(c, fmt.Sprintf("匹配 %d 行", len(p.filtered)))
-		}
-
-		if errText := p.errorText(info); errText != "" {
-			ui.Text(c, errText).FontSize(12).TextColor(t.Danger).
-				MaxLines(1).MaxWidth(320).Tooltip(errText)
-		}
+			port := info.Port
+			if port == "" {
+				port = "—"
+			}
+			common.Muted(c, "端口 "+port).SingleLine()
+			common.Muted(c, fmt.Sprintf("累计 %d 行", info.Total)).SingleLine()
+			if p.filterActive() {
+				common.Muted(c, fmt.Sprintf("匹配 %d 行", len(p.filtered))).SingleLine()
+			}
+		})
 	})
 }
 
@@ -206,28 +207,45 @@ func (p *Page) logArea(c *ui.Context) {
 	p.list.FollowEnd = true
 	p.list.Key = func(i int) any { return filtered[i].key }
 
-	ui.List(c, &p.list, len(filtered), func(i int) {
-		line := filtered[i]
-		ui.Row(c).Padding(2, 12).Gap(8).AlignItems(ui.Baseline).
-			Selectable().Children(func() {
-			ui.Text(c, line.at).Font("monospace").FontSize(12).
-				TextColor(t.TextMuted).Shrink(0)
-			ui.Text(c, line.text).Font("monospace").FontSize(12).
-				Grow(1).SingleLine()
-		})
-	}).Grow(1).Label("串口日志").Padding(6).Background(t.Surface).
-		Border(1, t.Border).Radius(12).KeepScrollbars(true).Children(func() {
-		if len(filtered) > 0 {
-			return
-		}
+	if len(filtered) == 0 {
 		title := "暂无日志"
 		desc := "连接 C-thermal 后点击「开始监视」，固件输出会实时显示在这里。"
 		if p.filterActive() {
 			title = "没有匹配的日志"
 			desc = "当前关键字或级别没有匹配的日志，清空筛选条件可显示全部内容。"
 		}
-		common.EmptyState(c, common.IconLogs, title, desc)
-	})
+		ui.Box(c).Grow(1).MinHeight(0).Padding(6).Background(t.Surface).
+			Border(1, t.Border).Radius(12).Children(func() {
+			common.EmptyState(c, common.IconLogs, title, desc)
+		})
+		return
+	}
+
+	ui.List(c, &p.list, len(filtered), func(i int) {
+		line := filtered[i]
+		tag, tagColor := logLevelTag(t, line.level)
+		ui.Row(c).Padding(4, 12).Gap(8).AlignItems(ui.Center).
+			Selectable().Children(func() {
+			ui.Text(c, tag).FontSize(10).Width(30).Shrink(0).TextColor(tagColor)
+			ui.Text(c, line.at).Font("monospace").FontSize(12).
+				TextColor(t.TextMuted).Shrink(0)
+			ui.Text(c, line.text).Font("monospace").FontSize(12).
+				Grow(1).SingleLine().Tooltip(line.text)
+		})
+	}).Grow(1).MinHeight(0).Label("串口日志").Padding(6).Background(t.Surface).
+		Border(1, t.Border).Radius(12).KeepScrollbars(true)
+}
+
+func logLevelTag(t *ui.Theme, level logview.Level) (string, ui.Color) {
+	switch level {
+	case logview.LevelWarning:
+		return "警告", t.Warning
+	case logview.LevelError:
+		return "错误", t.Danger
+	case logview.LevelInfo:
+		return "信息", t.TextMuted
+	}
+	return "", t.TextMuted
 }
 
 func (p *Page) applyFilter(lines []logview.Line) {
@@ -244,9 +262,10 @@ func (p *Page) applyFilter(lines []logview.Line) {
 		}
 		matched = append(matched, lines[i])
 		rows = append(rows, logRow{
-			at:   "[" + lines[i].At.Format("15:04:05.000") + "]",
-			text: lines[i].Text,
-			key:  strconv.Itoa(i) + "|" + strconv.FormatInt(lines[i].At.UnixNano(), 10),
+			at:    "[" + lines[i].At.Format("15:04:05.000") + "]",
+			text:  lines[i].Text,
+			key:   strconv.Itoa(i) + "|" + strconv.FormatInt(lines[i].At.UnixNano(), 10),
+			level: lines[i].Level(),
 		})
 	}
 	p.filtered = rows

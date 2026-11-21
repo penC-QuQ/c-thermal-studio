@@ -66,7 +66,6 @@ func regionFromPoints(a, b gridPoint) thermal.Region {
 }
 
 func (p *Page) drawViewport(pr *ui.Painter, r ui.Rect) {
-	pr.Fill(r, ui.Hex("#0a0a0d"), 0)
 	if p.bmp == nil {
 		return
 	}

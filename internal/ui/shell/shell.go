@@ -102,32 +102,43 @@ func (s *Shell) View(c *ui.Context) {
 
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 			s.header(c)
-			ui.Box(c).Grow(1).MinHeight(0).Background(t.Background).Children(func() {
+			ui.Box(c).Grow(1).MinHeight(0).Background(t.Background).Clip().Children(func() {
 				s.syncPageLifecycle()
-				switch s.app.Page() {
-				case app.PageDashboard:
-					s.dashboard.View(c)
-				case app.PageScreen:
-					s.screen.View(c)
-				case app.PageCamera:
-					s.camera.View(c)
-				case app.PageAnalysis:
-					s.analysis.View(c)
-				case app.PageGallery:
-					s.gallery.View(c)
-				case app.PageLogs:
-					s.logs.View(c)
-				case app.PageFirmware:
-					s.firmware.View(c)
-				case app.PageSettings:
-					s.settings.View(c)
-				default:
-					s.dashboard.View(c)
-				}
+				page := s.app.Page()
+				ui.Column(c).Key("page-" + page).Fill().MinHeight(0).
+					Transition(ui.ElementTransition{
+						Duration: 140 * time.Millisecond,
+						Enter:    &ui.Motion{Y: 6},
+					}).Children(func() {
+					s.pageView(c, page)
+				})
+				s.noticeBar(c)
 			})
-			s.noticeBar(c)
 		})
 	})
+}
+
+func (s *Shell) pageView(c *ui.Context, page string) {
+	switch page {
+	case app.PageDashboard:
+		s.dashboard.View(c)
+	case app.PageScreen:
+		s.screen.View(c)
+	case app.PageCamera:
+		s.camera.View(c)
+	case app.PageAnalysis:
+		s.analysis.View(c)
+	case app.PageGallery:
+		s.gallery.View(c)
+	case app.PageLogs:
+		s.logs.View(c)
+	case app.PageFirmware:
+		s.firmware.View(c)
+	case app.PageSettings:
+		s.settings.View(c)
+	default:
+		s.dashboard.View(c)
+	}
 }
 
 func (s *Shell) syncPageLifecycle() {
@@ -328,8 +339,8 @@ func (s *Shell) noticeBar(c *ui.Context) {
 		svg = common.IconAlert
 	}
 
-	ui.Row(c).Shrink(0).Padding(10, 24).Gap(10).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
+	ui.Row(c).Absolute().Right(24).Bottom(24).MaxWidth(560).Padding(10, 14).Gap(10).
+		Radius(10).Background(t.Surface).Border(1, t.Border).AlignItems(ui.Center).Children(func() {
 		ui.Icon(c, svg).FontSize(14).TextColor(color)
 		ui.Text(c, notice.Text).FontSize(12).Grow(1)
 		if common.IconButton(c, common.IconClose, "关闭").Clicked() {

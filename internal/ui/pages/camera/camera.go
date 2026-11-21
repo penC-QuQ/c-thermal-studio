@@ -95,10 +95,18 @@ func New(a *app.App) *Page {
 func (p *Page) View(c *ui.Context) {
 	p.refreshChannels()
 	p.syncScale()
-	root := common.PageBody(c, func() {
-		p.uvcCard(c)
-		p.previewCard(c)
-		p.channelCard(c)
+	root := ui.Row(c).Fill().AlignItems(ui.Stretch).Padding(20).Gap(16).Children(func() {
+		ui.Column(c).Grow(1).MinHeight(0).Gap(12).Children(func() {
+			p.previewCard(c)
+		})
+		ui.Column(c).Width(320).FillHeight().MinHeight(0).Gap(12).Children(func() {
+			common.PanelScroll(c, func() {
+				ui.Column(c).Gap(12).FillWidth().Padding(0, 0, 8, 0).Children(func() {
+					p.uvcCard(c)
+					p.channelCard(c)
+				})
+			})
+		})
 	})
 	root.OnUnmount(p.shutdown)
 	p.reconcile()
@@ -699,26 +707,26 @@ func (p *Page) refreshChannels() {
 func (p *Page) uvcCard(c *ui.Context) {
 	t := c.Theme()
 	common.Card(c).Children(func() {
-		ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-			box := ui.Box(c).Size(64, 64).Radius(14).Center()
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			box := ui.Box(c).Size(40, 40).Radius(10).Center()
 			if p.checked.uvc {
 				box.Background(t.Success)
 			} else {
 				box.Background(t.SurfacePressed)
 			}
 			box.Children(func() {
-				ui.Icon(c, common.IconCamera).FontSize(30).TextColor(t.Background)
+				ui.Icon(c, common.IconCamera).FontSize(20).TextColor(t.Background)
 			})
-			ui.Column(c).Gap(3).Grow(1).Children(func() {
-				ui.Text(c, uvcHeadline(p.checked.uvc)).FontSize(18).Bold()
-				ui.Text(c, uvcSubline(p.checked.uvc)).FontSize(12).TextColor(t.TextMuted)
+			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, uvcHeadline(p.checked.uvc)).FontSize(15).Bold().SingleLine()
+				ui.Text(c, uvcSubline(p.checked.uvc)).FontSize(11).TextColor(t.TextMuted)
 			})
-			if p.checked.uvc {
-				common.StatusPill(c, "UVC 就绪", t.Success)
-			} else {
-				common.StatusPill(c, "未检测到", t.TextMuted)
-			}
 		})
+		if p.checked.uvc {
+			common.StatusPill(c, "UVC 就绪", t.Success).Shrink(0).AlignSelf(ui.Start)
+		} else {
+			common.StatusPill(c, "未检测到", t.TextMuted).Shrink(0).AlignSelf(ui.Start)
+		}
 		ui.Divider(c)
 		common.KV(c, "视频格式", p.formatLine())
 		common.KV(c, "设备接口", `USB\VID_FFE7&PID_0721&MI_00`)
@@ -751,8 +759,8 @@ func (p *Page) channelCard(c *ui.Context) {
 
 func (p *Page) previewCard(c *ui.Context) {
 	t := c.Theme()
-	common.Card(c).Children(func() {
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+	common.Card(c).Grow(1).MinHeight(0).Children(func() {
+		ui.Row(c).Shrink(0).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
 				ui.Text(c, "实时热成像预览").FontSize(15).Bold()
 				ui.Text(c, "Media Foundation · UVC 原生热成像数据").FontSize(12).TextColor(t.TextMuted)
@@ -761,53 +769,59 @@ func (p *Page) previewCard(c *ui.Context) {
 		})
 
 		p.previewViewport(c)
-		p.previewControls(c)
-		p.previewStats(c)
+		ui.Column(c).Shrink(0).Gap(10).Children(func() {
+			p.previewControls(c)
+			p.previewStats(c)
+		})
 	})
 }
 
 func (p *Page) previewViewport(c *ui.Context) {
 	t := c.Theme()
-	ui.Row(c).Justify(ui.Center).Children(func() {
-		ui.Box(c).Width(760).MaxWidthPercent(100).AspectRatio(4.0/3.0).Radius(12).
-			Background(ui.Hex("#0a0a0d")).Border(1, t.Border).Clip().Center().Children(func() {
-			if p.bmp != nil {
-				ui.Image(c, p.bmp).Fill().Fit(ui.Contain)
-				return
-			}
-			ui.Column(c).Gap(10).Center().Children(func() {
-				ui.Icon(c, common.IconCamera).FontSize(44).TextColor(ui.Hex("#4b4b55"))
-				ui.Text(c, p.emptyPreviewText()).FontSize(13).TextColor(ui.Hex("#8b8b96")).TextAlign(ui.Center)
-			})
+	bg := ui.Hex("#0a0a0d")
+	if p.bmp != nil {
+		bg = t.Surface
+	}
+	ui.Box(c).Grow(1).MinHeight(0).FillWidth().Radius(12).
+		Background(bg).Border(1, t.Border).Clip().Center().Children(func() {
+		if p.bmp != nil {
+			ui.Image(c, p.bmp).Fill().Fit(ui.Contain)
+			return
+		}
+		ui.Column(c).Gap(10).Center().Children(func() {
+			ui.Icon(c, common.IconCamera).FontSize(44).TextColor(ui.Hex("#4b4b55"))
+			ui.Text(c, p.emptyPreviewText()).FontSize(13).TextColor(ui.Hex("#8b8b96")).TextAlign(ui.Center)
 		})
 	})
 }
 
 func (p *Page) previewControls(c *ui.Context) {
 	t := c.Theme()
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-		ui.Switch(c.Key("camera-live"), &p.live).Label("实时预览")
-		ui.Text(c, "实时预览").FontSize(12).TextColor(t.TextMuted)
-		ui.Segmented(c.Key("camera-scale"), &p.scaleIdx, scaleLabels...).Label("插值")
-		ui.Text(c, "插值").FontSize(12).TextColor(t.TextMuted)
-		ui.Spacer(c)
-		if p.starting || p.grabbing {
-			common.Muted(c, "正在读取…")
-		}
-		save := ui.Button(c.Key("camera-save"), "保存帧").Disabled(p.lastFrame == nil || p.frameBusy)
-		save.OnClick(p.saveFrame)
-		copyFrame := ui.Button(c.Key("camera-copy"), "复制帧").Disabled(p.lastFrame == nil || p.frameBusy)
-		copyFrame.OnClick(p.copyFrame)
-		if p.rec == nil {
-			record := ui.Button(c.Key("camera-record"), "开始录制").
-				Disabled(p.lastFrame == nil || p.recStopping)
-			record.OnClick(p.startRecording)
-		} else {
-			stop := ui.PrimaryButton(c.Key("camera-record-stop"), "停止并保存").Disabled(p.recStopping)
-			stop.OnClick(func() { p.stopRecording(false) })
-		}
-		ui.PrimaryButton(c.Key("camera-grab"), "立即抓帧").Disabled(p.grabbing || p.starting).
-			OnClick(p.grabOnce)
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Switch(c.Key("camera-live"), &p.live).Label("实时预览")
+			ui.Text(c, "实时预览").FontSize(12).TextColor(t.TextMuted).SingleLine().Shrink(0)
+			ui.Segmented(c.Key("camera-scale"), &p.scaleIdx, scaleLabels...).Label("插值")
+		})
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+			if p.starting || p.grabbing {
+				common.Muted(c, "正在读取…")
+			}
+			save := ui.Button(c.Key("camera-save"), "保存帧").Disabled(p.lastFrame == nil || p.frameBusy)
+			save.OnClick(p.saveFrame)
+			copyFrame := ui.Button(c.Key("camera-copy"), "复制帧").Disabled(p.lastFrame == nil || p.frameBusy)
+			copyFrame.OnClick(p.copyFrame)
+			if p.rec == nil {
+				record := ui.Button(c.Key("camera-record"), "开始录制").
+					Disabled(p.lastFrame == nil || p.recStopping)
+				record.OnClick(p.startRecording)
+			} else {
+				stop := ui.PrimaryButton(c.Key("camera-record-stop"), "停止并保存").Disabled(p.recStopping)
+				stop.OnClick(func() { p.stopRecording(false) })
+			}
+			ui.PrimaryButton(c.Key("camera-grab"), "立即抓帧").Disabled(p.grabbing || p.starting).
+				OnClick(p.grabOnce)
+		})
 	})
 }
 

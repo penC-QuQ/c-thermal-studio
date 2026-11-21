@@ -21,10 +21,6 @@ func (p *Page) deviceCard(c *ui.Context, snap app.SettingsSnapshot, online bool)
 				common.SectionTitle(c, "设备信息", "连接状态、固件与参数读取结果")
 			})
 			common.StatusPill(c, st.State.String(), statusColor(c, st.State))
-			if ui.Button(c, "重新读取").Key("settings-reload").Disabled(!online).Clicked() {
-				p.app.Dev.RefreshSettings()
-				p.app.Notify(app.NoticeInfo, "正在重新读取设备参数…")
-			}
 		})
 
 		ui.Row(c).Gap(24).AlignItems(ui.Start).Children(func() {
@@ -152,12 +148,7 @@ func (p *Page) overlayCard(c *ui.Context, editing bool) {
 		switchRow(c, "直方图", "显示画面温度分布直方图", &p.showHistogram, editing)
 
 		ui.Divider(c)
-		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-			common.Muted(c, "应用会将叠加层、成像与传感器中的改动统一写入设备。").Grow(1)
-			if ui.PrimaryButton(c, "应用").Key("settings-apply").Disabled(!editing).Clicked() {
-				p.apply()
-			}
-		})
+		common.Muted(c, "应用会将叠加层、成像与传感器中的改动统一写入设备。")
 	})
 }
 
