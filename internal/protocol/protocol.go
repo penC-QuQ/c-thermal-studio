@@ -31,6 +31,7 @@ const (
 	CmdSettingsSet      byte = 0x04
 	CmdScreenReadChunk  byte = 0x05
 	CmdRebootBootloader byte = 0x06
+	CmdThermalRead      byte = 0x07
 )
 
 const (

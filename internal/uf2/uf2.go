@@ -24,8 +24,87 @@ const (
 	BlockSize          = 512
 	DefaultVolumeLabel = "C-THERMAL"
 
-	headerSize = 32
+	headerSize       = 32
+	maxUF2Blocks     = (AppMaxSize + PayloadSize - 1) / PayloadSize
+	maxUF2Size       = int(maxUF2Blocks) * BlockSize
+	flagNotMainFlash = 0x00000001
 )
+
+// ValidateUF2 校验 UF2 的魔数、family、块序号、地址范围与总大小。
+func ValidateUF2(data []byte) error {
+	if len(data) == 0 {
+		return fmt.Errorf("UF2 文件为空")
+	}
+	if len(data)%BlockSize != 0 {
+		return fmt.Errorf("UF2 文件长度 %d 不是 %d 字节的整数倍", len(data), BlockSize)
+	}
+
+	blocks := len(data) / BlockSize
+	if blocks > int(maxUF2Blocks) {
+		return fmt.Errorf("UF2 总大小 %d 字节超过 App 区上限 %d 字节", len(data), maxUF2Size)
+	}
+
+	first := data[:BlockSize]
+	totalBlocks := binary.LittleEndian.Uint32(first[24:28])
+	if totalBlocks == 0 {
+		return fmt.Errorf("UF2 首块声明的总块数为 0")
+	}
+	if int(totalBlocks) != blocks {
+		return fmt.Errorf("UF2 总块数声明 %d 与实际块数 %d 不一致", totalBlocks, blocks)
+	}
+
+	expectedAddress := uint64(AppStart)
+	for index := 0; index < blocks; index++ {
+		block := data[index*BlockSize : (index+1)*BlockSize]
+		if err := validateUF2Block(block, uint32(index), totalBlocks, expectedAddress); err != nil {
+			return err
+		}
+		expectedAddress += PayloadSize
+	}
+	return nil
+}
+
+func validateUF2Block(block []byte, index, totalBlocks uint32, expectedAddress uint64) error {
+	if got := binary.LittleEndian.Uint32(block[0:4]); got != MagicStart0 {
+		return fmt.Errorf("第 %d 块魔数 0x%08X 无效（期望 0x%08X）", index, got, MagicStart0)
+	}
+	if got := binary.LittleEndian.Uint32(block[4:8]); got != MagicStart1 {
+		return fmt.Errorf("第 %d 块魔数 0x%08X 无效（期望 0x%08X）", index, got, MagicStart1)
+	}
+	if got := binary.LittleEndian.Uint32(block[BlockSize-4 : BlockSize]); got != MagicEnd {
+		return fmt.Errorf("第 %d 块结束魔数 0x%08X 无效（期望 0x%08X）", index, got, MagicEnd)
+	}
+
+	flags := binary.LittleEndian.Uint32(block[8:12])
+	if flags&FlagFamilyIDPresent == 0 {
+		return fmt.Errorf("第 %d 块未标记 familyID", index)
+	}
+	if flags&flagNotMainFlash != 0 {
+		return fmt.Errorf("第 %d 块标记为非主 Flash，不能用于升级", index)
+	}
+	if got := binary.LittleEndian.Uint32(block[28:32]); got != FamilyID {
+		return fmt.Errorf("第 %d 块 familyID 0x%08X 不匹配（期望 0x%08X）", index, got, FamilyID)
+	}
+
+	if got := binary.LittleEndian.Uint32(block[16:20]); got != PayloadSize {
+		return fmt.Errorf("第 %d 块 payload 大小 %d 无效（期望 %d）", index, got, PayloadSize)
+	}
+	if got := binary.LittleEndian.Uint32(block[20:24]); got != index {
+		return fmt.Errorf("第 %d 块块序号为 %d，序号不连续", index, got)
+	}
+	if got := binary.LittleEndian.Uint32(block[24:28]); got != totalBlocks {
+		return fmt.Errorf("第 %d 块总块数 %d 与首块 %d 不一致", index, got, totalBlocks)
+	}
+
+	address := uint64(binary.LittleEndian.Uint32(block[12:16]))
+	if address != expectedAddress {
+		return fmt.Errorf("第 %d 块地址 0x%08X 不连续（期望 0x%08X）", index, address, expectedAddress)
+	}
+	if address < uint64(AppStart) || address+PayloadSize > uint64(AppEnd) {
+		return fmt.Errorf("第 %d 块地址 0x%08X 超出 App 区 0x%08X..0x%08X", index, address, AppStart, AppEnd)
+	}
+	return nil
+}
 
 // ValidateAppImage 校验 App 向量表与镜像长度是否符合 UF2 升级要求。
 func ValidateAppImage(data []byte, base uint32) error {

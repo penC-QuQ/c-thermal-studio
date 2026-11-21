@@ -146,6 +146,136 @@ func TestValidateAppImage(t *testing.T) {
 	}
 }
 
+func TestValidateUF2(t *testing.T) {
+	encoded, blocks, err := EncodeBinToUF2(imageWith(0x20020000, AppStart|0x101, 600), AppStart)
+	if err != nil {
+		t.Fatalf("准备 UF2 失败: %v", err)
+	}
+	if blocks != 3 {
+		t.Fatalf("块数 = %d，期望 3", blocks)
+	}
+	if err := ValidateUF2(encoded); err != nil {
+		t.Fatalf("合法 UF2 校验失败: %v", err)
+	}
+
+	clone := func() []byte {
+		out := make([]byte, len(encoded))
+		copy(out, encoded)
+		return out
+	}
+	removeBlock := func(index int) []byte {
+		out := make([]byte, 0, len(encoded)-BlockSize)
+		out = append(out, encoded[:index*BlockSize]...)
+		out = append(out, encoded[(index+1)*BlockSize:]...)
+		return out
+	}
+
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"空文件", nil},
+		{"长度不是块大小整数倍", encoded[:len(encoded)-100]},
+		{"首块魔数错误", func() []byte { b := clone(); b[0] = 0; return b }()},
+		{"第二魔数错误", func() []byte { b := clone(); b[4] = 0; return b }()},
+		{"结束魔数错误", func() []byte { b := clone(); b[BlockSize-1] = 0; return b }()},
+		{"缺少 family 标志", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[8:12], 0); return b }()},
+		{"familyID 错误", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[28:32], 0x12345678); return b }()},
+		{"缺少中间块", removeBlock(1)},
+		{"块序号不连续", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[BlockSize+20:BlockSize+24], 5); return b }()},
+		{"总块数不一致", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[24:28], 4); return b }()},
+		{"payload 大小错误", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[16:20], 200); return b }()},
+		{"地址不连续", func() []byte {
+			b := clone()
+			binary.LittleEndian.PutUint32(b[BlockSize+12:BlockSize+16], AppStart+PayloadSize*3)
+			return b
+		}()},
+		{"地址超出 App 区", func() []byte { b := clone(); binary.LittleEndian.PutUint32(b[12:16], AppEnd-128); return b }()},
+		{"总大小超过上限", make([]byte, maxUF2Size+BlockSize)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidateUF2(tt.data); err == nil {
+				t.Fatal("期望校验失败，实际通过")
+			}
+		})
+	}
+}
+
+func TestFlashUF2FileRejectsInvalidBeforeVolume(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bad.uf2")
+	if err := os.WriteFile(path, make([]byte, BlockSize), 0o644); err != nil {
+		t.Fatalf("写入测试文件失败: %v", err)
+	}
+
+	_, err := FlashUF2File(context.Background(), path, FlashOptions{})
+	if err == nil || !strings.Contains(err.Error(), "校验失败") {
+		t.Fatalf("错误 = %v，期望在查找升级盘前返回校验失败", err)
+	}
+}
+
+func TestWriteUF2Progress(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5A}, BlockSize*3+17)
+	path := filepath.Join(t.TempDir(), "payload.uf2")
+	var lastWritten, lastTotal int64
+	calls := 0
+
+	err := writeUF2(context.Background(), path, payload, func(string) {}, func(written, total int64) {
+		calls++
+		lastWritten, lastTotal = written, total
+	})
+	if err != nil {
+		t.Fatalf("writeUF2: %v", err)
+	}
+	if lastWritten != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("最终进度 = %d/%d，期望 %d/%d", lastWritten, lastTotal, len(payload), len(payload))
+	}
+	if calls != 4 {
+		t.Fatalf("进度回调次数 = %d，期望 4", calls)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("写入内容不匹配")
+	}
+}
+
+func TestWriteUF2Canceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	path := filepath.Join(t.TempDir(), "canceled.uf2")
+	err := writeUF2(ctx, path, bytes.Repeat([]byte{1}, BlockSize), func(string) {}, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("错误 = %v，期望 context.Canceled", err)
+	}
+}
+
+func TestWriteUF2StopsBetweenBlocks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	payload := bytes.Repeat([]byte{1}, BlockSize*4)
+	path := filepath.Join(t.TempDir(), "stopped.uf2")
+	var lastWritten int64
+
+	err := writeUF2(ctx, path, payload, func(string) {}, func(written, total int64) {
+		lastWritten = written
+		if written >= BlockSize {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("错误 = %v，期望 context.Canceled", err)
+	}
+	if lastWritten >= int64(len(payload)) {
+		t.Fatalf("取消后不应继续写完整文件，进度 %d/%d", lastWritten, len(payload))
+	}
+}
+
 func TestEncodeBinToUF2SingleBlock(t *testing.T) {
 	data := imageWith(0x20020000, AppStart|0x101, 100)
 	encoded, blocks, err := EncodeBinToUF2(data, AppStart)

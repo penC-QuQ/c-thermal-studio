@@ -2,6 +2,7 @@
 bin/
 build/
 dist/
+.mygo/
 
 # 本地零散编译产物
 *.exe

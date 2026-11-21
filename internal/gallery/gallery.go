@@ -1,10 +1,13 @@
 package gallery
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -231,6 +234,41 @@ func LoadImage(path string) (*image.RGBA, error) {
 	return img, nil
 }
 
+// ExportOptions 控制批量导出的格式、倍率与目标目录。
+type ExportOptions struct {
+	Scale     int
+	Format    string
+	OutDir    string
+	Overwrite bool
+}
+
+// FileError 记录批量操作中单个文件的失败原因。
+type FileError struct {
+	Item Item
+	Err  error
+}
+
+func (e FileError) Error() string {
+	return fmt.Sprintf("%s: %v", e.Item.Name, e.Err)
+}
+
+// BatchResult 是批量导出或归档的结果。
+type BatchResult struct {
+	Total     int
+	Done      int
+	Succeeded int
+	Failed    []FileError
+	Canceled  bool
+}
+
+// FirstError 返回第一个失败原因，没有失败时返回 nil。
+func (r BatchResult) FirstError() error {
+	if len(r.Failed) == 0 {
+		return nil
+	}
+	return r.Failed[0].Err
+}
+
 // Export 将图片按最近邻放大后导出为 PNG。
 func (l *Library) Export(item Item, dest string, scale int) error {
 	if scale <= 0 {
@@ -241,7 +279,79 @@ func (l *Library) Export(item Item, dest string, scale int) error {
 	if err != nil {
 		return err
 	}
+	return writeEncodedImage(dest, "png", scaleNearest(img, scale), true)
+}
 
+// ExportMany 将多张图片按最近邻放大后导出到 opts.OutDir，逐个汇报进度。
+func ExportMany(items []Item, opts ExportOptions, progress func(done, total int)) (BatchResult, error) {
+	return ExportManyContext(context.Background(), items, opts, progress)
+}
+
+// ExportManyContext 是带取消的 ExportMany，ctx 取消后跳过剩余图片并返回已完成的进度。
+func ExportManyContext(ctx context.Context, items []Item, opts ExportOptions, progress func(done, total int)) (BatchResult, error) {
+	format, err := normalizeExportFormat(opts.Format)
+	if err != nil {
+		return BatchResult{Total: len(items)}, err
+	}
+	if strings.TrimSpace(opts.OutDir) == "" {
+		return BatchResult{Total: len(items)}, fmt.Errorf("未指定导出目录")
+	}
+	if opts.Scale <= 0 {
+		opts.Scale = defaultExportScale
+	}
+	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+		return BatchResult{Total: len(items)}, fmt.Errorf("创建导出目录 %s 失败: %w", opts.OutDir, err)
+	}
+
+	result := BatchResult{Total: len(items)}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			result.Canceled = true
+			return result, nil
+		}
+
+		err := exportOne(item, opts.OutDir, format, opts.Scale, opts.Overwrite)
+		if err != nil {
+			result.Failed = append(result.Failed, FileError{Item: item, Err: err})
+		} else {
+			result.Succeeded++
+		}
+		result.Done++
+		if progress != nil {
+			progress(result.Done, result.Total)
+		}
+	}
+	return result, nil
+}
+
+func exportOne(item Item, outDir, format string, scale int, overwrite bool) error {
+	img, err := LoadImage(item.Path)
+	if err != nil {
+		return err
+	}
+	dest := filepath.Join(outDir, exportName(item.Name, format))
+	return writeEncodedImage(dest, format, scaleNearest(img, scale), overwrite)
+}
+
+func normalizeExportFormat(format string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "png":
+		return "png", nil
+	case "jpg", "jpeg":
+		return "jpg", nil
+	default:
+		return "", fmt.Errorf("不支持的导出格式 %q（仅支持 png / jpg）", format)
+	}
+}
+
+func exportName(name, format string) string {
+	return strings.TrimSuffix(name, filepath.Ext(name)) + "." + format
+}
+
+func scaleNearest(img *image.RGBA, scale int) *image.RGBA {
+	if scale <= 0 {
+		scale = defaultExportScale
+	}
 	srcW, srcH := img.Bounds().Dx(), img.Bounds().Dy()
 	dstW, dstH := srcW*scale, srcH*scale
 	scaled := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
@@ -254,10 +364,21 @@ func (l *Library) Export(item Item, dest string, scale int) error {
 			d[0], d[1], d[2], d[3] = s[0], s[1], s[2], s[3]
 		}
 	}
+	return scaled
+}
 
+// writeEncodedImage 先写临时文件再提交，覆盖时先移除目标以兼容 Windows 的 os.Rename。
+func writeEncodedImage(dest, format string, img image.Image, overwrite bool) error {
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("创建导出目录 %s 失败: %w", dir, err)
+	}
+	if !overwrite {
+		if _, err := os.Stat(dest); err == nil {
+			return fmt.Errorf("目标文件已存在: %s", dest)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("检查目标文件 %s 失败: %w", dest, err)
+		}
 	}
 
 	tmp, err := os.CreateTemp(dir, ".gallery-*.tmp")
@@ -273,17 +394,103 @@ func (l *Library) Export(item Item, dest string, scale int) error {
 		}
 	}()
 
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := encoder.Encode(tmp, scaled); err != nil {
-		return fmt.Errorf("编码 PNG 失败: %w", err)
+	switch format {
+	case "png":
+		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+		err = encoder.Encode(tmp, img)
+	case "jpg":
+		err = jpeg.Encode(tmp, img, &jpeg.Options{Quality: 95})
+	default:
+		err = fmt.Errorf("不支持的导出格式 %q", format)
+	}
+	if err != nil {
+		return fmt.Errorf("编码 %s 失败: %w", strings.ToUpper(format), err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("写入导出文件失败: %w", err)
+	}
+
+	if overwrite {
+		if err := os.Remove(dest); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("覆盖目标文件 %s 失败: %w", dest, err)
+		}
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
 		return fmt.Errorf("保存导出文件 %s 失败: %w", dest, err)
 	}
 	committed = true
+	return nil
+}
+
+// DefaultArchiveDir 返回 图片\C-thermal\archive\<yyyyMMdd-HHmmss> 归档目录。
+func DefaultArchiveDir(t time.Time) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("获取用户目录失败: %w", err)
+	}
+	if home == "" {
+		return "", fmt.Errorf("获取用户目录失败: 用户目录为空")
+	}
+	return filepath.Join(home, "Pictures", "C-thermal", "archive", t.Format("20060102-150405")), nil
+}
+
+// ArchiveMany 将原始 BMP 文件复制到 outDir，保留文件名并逐张汇报进度。
+func ArchiveMany(items []Item, outDir string, progress func(done, total int)) (BatchResult, error) {
+	return ArchiveManyContext(context.Background(), items, outDir, progress)
+}
+
+// ArchiveManyContext 是带取消的 ArchiveMany。
+func ArchiveManyContext(ctx context.Context, items []Item, outDir string, progress func(done, total int)) (BatchResult, error) {
+	if strings.TrimSpace(outDir) == "" {
+		return BatchResult{Total: len(items)}, fmt.Errorf("未指定归档目录")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return BatchResult{Total: len(items)}, fmt.Errorf("创建归档目录 %s 失败: %w", outDir, err)
+	}
+
+	result := BatchResult{Total: len(items)}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			result.Canceled = true
+			return result, nil
+		}
+
+		err := copyFile(item.Path, filepath.Join(outDir, item.Name))
+		if err != nil {
+			result.Failed = append(result.Failed, FileError{Item: item, Err: err})
+		} else {
+			result.Succeeded++
+		}
+		result.Done++
+		if progress != nil {
+			progress(result.Done, result.Total)
+		}
+	}
+	return result, nil
+}
+
+func copyFile(src, dst string) error {
+	if strings.EqualFold(filepath.Clean(src), filepath.Clean(dst)) {
+		return fmt.Errorf("源文件与归档目标相同: %s", src)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("读取源文件 %s 失败: %w", src, err)
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("创建归档文件 %s 失败: %w", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return fmt.Errorf("复制 %s 到 %s 失败: %w", src, dst, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("写入归档文件 %s 失败: %w", dst, err)
+	}
 	return nil
 }
 

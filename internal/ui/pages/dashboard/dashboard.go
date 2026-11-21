@@ -174,6 +174,7 @@ func (p *Page) entriesCard(c *ui.Context) {
 			page  string
 		}{
 			{common.IconScreen, "设备屏幕镜像", "实时查看 320×240 屏幕并模拟按键", app.PageScreen},
+			{common.IconAnalysis, "热成像分析", "实时温度矩阵、区域统计与温度曲线", app.PageAnalysis},
 			{common.IconGallery, "SD 卡相册", "浏览、放大导出 32×24 热图", app.PageGallery},
 			{common.IconLogs, "串口日志", "自动识别 CDC 串口并实时监听", app.PageLogs},
 			{common.IconFirmware, "固件升级", "UF2 一键升级与异常恢复", app.PageFirmware},

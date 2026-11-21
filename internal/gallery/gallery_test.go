@@ -2,9 +2,11 @@ package gallery
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -397,5 +399,298 @@ func TestFindDeviceRootPicksNewest(t *testing.T) {
 	}
 	if got != rootB {
 		t.Fatalf("选中根目录 = %q，期望 %q", got, rootB)
+	}
+}
+
+func writeBMPItem(t *testing.T, dir, name string, pixels []color.RGBA) Item {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, makeBMP(t, 2, 2, false, 24, pixels), 0o644); err != nil {
+		t.Fatalf("写入 %s 失败: %v", name, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("读取 %s 信息失败: %v", name, err)
+	}
+	return Item{Name: name, Path: path, Size: info.Size(), ModTime: info.ModTime()}
+}
+
+func exportTestPixels() []color.RGBA {
+	return []color.RGBA{
+		{R: 255, A: 255}, {G: 255, A: 255},
+		{B: 255, A: 255}, {R: 255, G: 255, B: 255, A: 255},
+	}
+}
+
+func TestExportManyPNG(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0001.bmp", exportTestPixels())
+	outDir := filepath.Join(t.TempDir(), "batch")
+
+	var progress [][2]int
+	result, err := ExportMany([]Item{item}, ExportOptions{Scale: 4, Format: "png", OutDir: outDir}, func(done, total int) {
+		progress = append(progress, [2]int{done, total})
+	})
+	if err != nil {
+		t.Fatalf("ExportMany 失败: %v", err)
+	}
+	if result.Total != 1 || result.Done != 1 || result.Succeeded != 1 || len(result.Failed) != 0 || result.Canceled {
+		t.Fatalf("批量导出结果 = %+v", result)
+	}
+	if len(progress) != 1 || progress[0] != [2]int{1, 1} {
+		t.Fatalf("进度回调 = %v，期望 [[1 1]]", progress)
+	}
+
+	dest := filepath.Join(outDir, "IMG_0001.png")
+	file, err := os.Open(dest)
+	if err != nil {
+		t.Fatalf("打开导出文件失败: %v", err)
+	}
+	defer file.Close()
+	img, err := png.Decode(file)
+	if err != nil {
+		t.Fatalf("解码 PNG 失败: %v", err)
+	}
+	if bounds := img.Bounds(); bounds.Dx() != 8 || bounds.Dy() != 8 {
+		t.Fatalf("导出尺寸 = %v，期望 8x8", bounds)
+	}
+	want := exportTestPixels()
+	for y := 0; y < 8; y++ {
+		for x := 0; x < 8; x++ {
+			got := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
+			expected := want[(y/4)*2+x/4]
+			if got != expected {
+				t.Fatalf("导出像素 (%d,%d) = %v，期望 %v", x, y, got, expected)
+			}
+		}
+	}
+}
+
+func TestExportManyJPGScaleAndName(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0002.BMP", exportTestPixels())
+	outDir := filepath.Join(t.TempDir(), "jpg")
+
+	result, err := ExportMany([]Item{item}, ExportOptions{Scale: 16, Format: "JPG", OutDir: outDir}, nil)
+	if err != nil {
+		t.Fatalf("ExportMany 失败: %v", err)
+	}
+	if result.Succeeded != 1 || len(result.Failed) != 0 {
+		t.Fatalf("批量导出结果 = %+v", result)
+	}
+
+	dest := filepath.Join(outDir, "IMG_0002.jpg")
+	file, err := os.Open(dest)
+	if err != nil {
+		t.Fatalf("打开导出文件失败: %v", err)
+	}
+	defer file.Close()
+	img, err := jpeg.Decode(file)
+	if err != nil {
+		t.Fatalf("解码 JPG 失败: %v", err)
+	}
+	if bounds := img.Bounds(); bounds.Dx() != 32 || bounds.Dy() != 32 {
+		t.Fatalf("JPG 尺寸 = %v，期望 32x32", bounds)
+	}
+	got := color.RGBAModel.Convert(img.At(16, 16)).(color.RGBA)
+	if got.R > 200 && got.G > 200 && got.B > 200 {
+		return
+	}
+	t.Fatalf("JPG 中心像素 = %v，期望接近白色", got)
+}
+
+func TestExportManyDefaultScale(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0003.bmp", exportTestPixels())
+	outDir := t.TempDir()
+
+	result, err := ExportMany([]Item{item}, ExportOptions{Format: "png", OutDir: outDir}, nil)
+	if err != nil {
+		t.Fatalf("ExportMany 失败: %v", err)
+	}
+	if result.Succeeded != 1 {
+		t.Fatalf("批量导出结果 = %+v", result)
+	}
+	file, err := os.Open(filepath.Join(outDir, "IMG_0003.png"))
+	if err != nil {
+		t.Fatalf("打开导出文件失败: %v", err)
+	}
+	defer file.Close()
+	img, err := png.Decode(file)
+	if err != nil {
+		t.Fatalf("解码 PNG 失败: %v", err)
+	}
+	if bounds := img.Bounds(); bounds.Dx() != 16 || bounds.Dy() != 16 {
+		t.Fatalf("默认倍率导出尺寸 = %v，期望 16x16", bounds)
+	}
+}
+
+func TestExportManyOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0004.bmp", exportTestPixels())
+	outDir := t.TempDir()
+	dest := filepath.Join(outDir, "IMG_0004.png")
+	sentinel := []byte("existing")
+	if err := os.WriteFile(dest, sentinel, 0o644); err != nil {
+		t.Fatalf("写入已存在文件失败: %v", err)
+	}
+
+	result, err := ExportMany([]Item{item}, ExportOptions{Format: "png", OutDir: outDir}, nil)
+	if err != nil {
+		t.Fatalf("ExportMany 失败: %v", err)
+	}
+	if result.Succeeded != 0 || len(result.Failed) != 1 || result.FirstError() == nil {
+		t.Fatalf("不覆盖时应失败，结果 = %+v", result)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("读取目标文件失败: %v", err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("不覆盖时目标文件被改写: %q", got)
+	}
+
+	result, err = ExportMany([]Item{item}, ExportOptions{Format: "png", OutDir: outDir, Overwrite: true}, nil)
+	if err != nil {
+		t.Fatalf("覆盖导出失败: %v", err)
+	}
+	if result.Succeeded != 1 || len(result.Failed) != 0 {
+		t.Fatalf("覆盖导出结果 = %+v", result)
+	}
+	file, err := os.Open(dest)
+	if err != nil {
+		t.Fatalf("打开目标文件失败: %v", err)
+	}
+	defer file.Close()
+	img, err := png.Decode(file)
+	if err != nil {
+		t.Fatalf("覆盖后解码 PNG 失败: %v", err)
+	}
+	if bounds := img.Bounds(); bounds.Dx() != 16 || bounds.Dy() != 16 {
+		t.Fatalf("覆盖后尺寸 = %v，期望 16x16", bounds)
+	}
+}
+
+func TestExportManyPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0009.bmp", exportTestPixels())
+	missing := Item{Name: "IMG_9999.bmp", Path: filepath.Join(dir, "IMG_9999.bmp")}
+	outDir := t.TempDir()
+
+	var lastDone, lastTotal int
+	result, err := ExportMany([]Item{missing, item}, ExportOptions{Format: "png", OutDir: outDir}, func(done, total int) {
+		lastDone, lastTotal = done, total
+	})
+	if err != nil {
+		t.Fatalf("ExportMany 失败: %v", err)
+	}
+	if result.Succeeded != 1 || len(result.Failed) != 1 || result.Failed[0].Item.Name != missing.Name {
+		t.Fatalf("部分失败结果 = %+v", result)
+	}
+	if lastDone != 2 || lastTotal != 2 {
+		t.Fatalf("最终进度 = %d/%d，期望 2/2", lastDone, lastTotal)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, item.Name)); err == nil {
+		t.Fatalf("成功项应以 png 导出，实际存在 %s", item.Name)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "IMG_0009.png")); err != nil {
+		t.Fatalf("成功项未导出: %v", err)
+	}
+}
+
+func TestExportManyValidationAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0005.bmp", exportTestPixels())
+
+	if _, err := ExportMany([]Item{item}, ExportOptions{Format: "gif", OutDir: t.TempDir()}, nil); err == nil {
+		t.Fatal("不支持的格式应返回错误")
+	}
+	if _, err := ExportMany([]Item{item}, ExportOptions{Format: "png", OutDir: "  "}, nil); err == nil {
+		t.Fatal("空导出目录应返回错误")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	outDir := t.TempDir()
+	result, err := ExportManyContext(ctx, []Item{item}, ExportOptions{Format: "png", OutDir: outDir}, nil)
+	if err != nil {
+		t.Fatalf("取消的导出不应返回错误: %v", err)
+	}
+	if !result.Canceled || result.Succeeded != 0 || result.Done != 0 {
+		t.Fatalf("取消结果 = %+v", result)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		t.Fatalf("读取导出目录失败: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("取消后不应产生文件: %v", entries)
+	}
+}
+
+func TestArchiveMany(t *testing.T) {
+	dir := t.TempDir()
+	itemA := writeBMPItem(t, dir, "IMG_0006.bmp", exportTestPixels())
+	itemB := writeBMPItem(t, dir, "IMG_0007.bmp", []color.RGBA{
+		{R: 1, G: 2, B: 3, A: 255}, {R: 4, G: 5, B: 6, A: 255},
+		{R: 7, G: 8, B: 9, A: 255}, {R: 10, G: 11, B: 12, A: 255},
+	})
+	archiveDir := filepath.Join(t.TempDir(), "archive", "20261121-130507")
+
+	var progress [][2]int
+	result, err := ArchiveMany([]Item{itemA, itemB}, archiveDir, func(done, total int) {
+		progress = append(progress, [2]int{done, total})
+	})
+	if err != nil {
+		t.Fatalf("ArchiveMany 失败: %v", err)
+	}
+	if result.Succeeded != 2 || result.Done != 2 || len(result.Failed) != 0 {
+		t.Fatalf("归档结果 = %+v", result)
+	}
+	if len(progress) != 2 || progress[1] != [2]int{2, 2} {
+		t.Fatalf("归档进度 = %v", progress)
+	}
+
+	for _, item := range []Item{itemA, itemB} {
+		want, err := os.ReadFile(item.Path)
+		if err != nil {
+			t.Fatalf("读取源文件失败: %v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(archiveDir, item.Name))
+		if err != nil {
+			t.Fatalf("读取归档文件 %s 失败: %v", item.Name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("归档文件 %s 内容不一致", item.Name)
+		}
+	}
+}
+
+func TestArchiveManyPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	item := writeBMPItem(t, dir, "IMG_0008.bmp", exportTestPixels())
+	missing := Item{Name: "IMG_9999.bmp", Path: filepath.Join(dir, "IMG_9999.bmp")}
+	archiveDir := t.TempDir()
+
+	result, err := ArchiveMany([]Item{missing, item}, archiveDir, nil)
+	if err != nil {
+		t.Fatalf("ArchiveMany 失败: %v", err)
+	}
+	if result.Succeeded != 1 || len(result.Failed) != 1 || result.Failed[0].Item.Name != missing.Name {
+		t.Fatalf("部分失败结果 = %+v", result)
+	}
+	if _, err := os.Stat(filepath.Join(archiveDir, item.Name)); err != nil {
+		t.Fatalf("成功项未归档: %v", err)
+	}
+}
+
+func TestDefaultArchiveDir(t *testing.T) {
+	dir, err := DefaultArchiveDir(time.Date(2026, 11, 21, 13, 5, 7, 0, time.Local))
+	if err != nil {
+		t.Fatalf("DefaultArchiveDir 失败: %v", err)
+	}
+	want := filepath.Join("Pictures", "C-thermal", "archive", "20261121-130507")
+	if !strings.HasSuffix(dir, want) {
+		t.Fatalf("归档目录 = %q，期望以 %q 结尾", dir, want)
 	}
 }

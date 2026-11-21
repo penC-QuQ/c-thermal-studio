@@ -6,6 +6,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"c-thermal-studio/internal/app"
+	"c-thermal-studio/internal/prefs"
 	"c-thermal-studio/internal/protocol"
 	"c-thermal-studio/internal/ui/common"
 )
@@ -17,7 +18,8 @@ var styleLabels = []string{"铁红", "彩虹", "白热", "黑热"}
 var fpsLabels = []string{"0.5 Hz", "1 Hz", "2 Hz", "4 Hz", "8 Hz", "16 Hz", "32 Hz", "64 Hz"}
 
 type Page struct {
-	app *app.App
+	app   *app.App
+	prefs *prefs.Store
 
 	lastSeq uint64
 
@@ -32,16 +34,22 @@ type Page struct {
 	emissivity float64
 	backlight  float64
 
+	themeIndex   int
+	closeToTray  bool
+	notifyDevice bool
+
 	confirmReset bool
 }
 
-func New(a *app.App) *Page {
+func New(a *app.App, store *prefs.Store) *Page {
 	return &Page{
-		app:        a,
-		style:      styleLabels[0],
-		fps:        fpsLabels[4],
-		emissivity: 0.95,
-		backlight:  500,
+		app:          a,
+		prefs:        store,
+		style:        styleLabels[0],
+		fps:          fpsLabels[4],
+		emissivity:   0.95,
+		backlight:    500,
+		notifyDevice: prefs.Default().NotifyDevice,
 	}
 }
 
@@ -57,6 +65,7 @@ func (p *Page) View(c *ui.Context) {
 
 	common.PageBody(c, func() {
 		p.deviceCard(c, snap, online)
+		p.appearanceCard(c)
 		ui.Row(c).Gap(16).AlignItems(ui.Start).Children(func() {
 			ui.Column(c).Grow(1).Basis(0).Gap(16).Children(func() {
 				p.overlayCard(c, editing)

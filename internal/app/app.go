@@ -5,6 +5,8 @@ import (
 	"sync"
 	"time"
 
+	"c-thermal-studio/internal/protocol"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -13,13 +15,14 @@ const (
 	PageDashboard = "dashboard"
 	PageScreen    = "screen"
 	PageCamera    = "camera"
+	PageAnalysis  = "analysis"
 	PageGallery   = "gallery"
 	PageLogs      = "logs"
 	PageFirmware  = "firmware"
 	PageSettings  = "settings"
 )
 
-const Version = "0.1.0"
+const Version = "0.4.0"
 
 func DisplayVersion() string {
 	if v := mygo.App.Version(); v != "" {
@@ -38,6 +41,7 @@ var Pages = []PageDef{
 	{PageDashboard, "概览", "设备状态与快捷入口"},
 	{PageScreen, "设备屏幕", "320×240 屏幕镜像与虚拟遥控"},
 	{PageCamera, "热成像预览", "UVC 实时热成像画面"},
+	{PageAnalysis, "热成像分析", "实时温度矩阵、区域统计与温度曲线"},
 	{PageGallery, "SD 卡相册", "热图浏览与批量导出"},
 	{PageLogs, "串口日志", "固件运行日志实时监视"},
 	{PageFirmware, "固件升级", "UF2 一键升级与救砖"},
@@ -71,6 +75,7 @@ type Notice struct {
 type App struct {
 	Dev *Device
 	Scr *Screen
+	Thm *Thermal
 
 	mu        sync.Mutex
 	page      string
@@ -82,13 +87,18 @@ type App struct {
 
 	bitmap    *ui.Bitmap
 	bitmapSeq uint64
+
+	thermalMu  sync.Mutex
+	thermal    *protocol.ThermalFrame
+	thermalSeq uint64
 }
 
 func New() *App {
-	return &App{page: PageDashboard, Dev: NewDevice(), Scr: NewScreen()}
+	return &App{page: PageDashboard, Dev: NewDevice(), Scr: NewScreen(), Thm: NewThermal()}
 }
 
 func (a *App) Close() {
+	a.Thm.Stop()
 	a.Scr.Stop()
 	a.Dev.Stop()
 }
@@ -98,6 +108,7 @@ func (a *App) Attach(w *mygo.Window) {
 	a.win = w
 	a.winMu.Unlock()
 	a.Scr.Start(a.Dev.GrabScreen, a.postFrame, a.invalidate)
+	a.Thm.Start(a.Dev.GrabThermal, a.postThermal, a.invalidate)
 	a.Dev.Start(a.invalidate)
 }
 
@@ -169,4 +180,18 @@ func (a *App) Bitmap() *ui.Bitmap {
 
 func (a *App) BitmapSeq() uint64 {
 	return a.bitmapSeq
+}
+
+func (a *App) postThermal(frame *protocol.ThermalFrame) {
+	a.thermalMu.Lock()
+	a.thermal = frame
+	a.thermalSeq++
+	a.thermalMu.Unlock()
+	a.invalidate()
+}
+
+func (a *App) ThermalSnapshot() (*protocol.ThermalFrame, uint64) {
+	a.thermalMu.Lock()
+	defer a.thermalMu.Unlock()
+	return a.thermal, a.thermalSeq
 }

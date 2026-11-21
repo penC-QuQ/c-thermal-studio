@@ -30,6 +30,55 @@ type Line struct {
 	Text string
 }
 
+// Level 是固件日志行的级别过滤条件。
+type Level int
+
+const (
+	LevelAll Level = iota
+	LevelInfo
+	LevelWarning
+	LevelError
+)
+
+// String 返回级别的中文名称。
+func (l Level) String() string {
+	switch l {
+	case LevelInfo:
+		return "信息"
+	case LevelWarning:
+		return "警告"
+	case LevelError:
+		return "错误"
+	default:
+		return "全部"
+	}
+}
+
+// Level 返回日志行自身的级别，无前缀的行按普通输出处理。
+func (l Line) Level() Level {
+	return DetectLevel(l.Text)
+}
+
+// DetectLevel 从固件日志前缀识别级别，仅识别 [Info]/[Warning]/[Error]。
+func DetectLevel(text string) Level {
+	text = strings.TrimLeft(text, " \t")
+	switch {
+	case strings.HasPrefix(text, "[Error]"):
+		return LevelError
+	case strings.HasPrefix(text, "[Warning]"):
+		return LevelWarning
+	case strings.HasPrefix(text, "[Info]"):
+		return LevelInfo
+	default:
+		return LevelAll
+	}
+}
+
+// Matches 判断日志行是否符合当前级别过滤条件。
+func (l Level) Matches(line Level) bool {
+	return l == LevelAll || l == line
+}
+
 // Info 是供 UI 轮询的日志会话状态快照。
 type Info struct {
 	Running bool
@@ -45,6 +94,7 @@ type Info struct {
 type Session struct {
 	mu      sync.Mutex
 	buffer  lineBuffer
+	frozen  []Line
 	port    *serial.Port
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -103,6 +153,7 @@ func (s *Session) Start(port string) error {
 	s.done = done
 	s.running = true
 	s.paused = false
+	s.frozen = nil
 	s.device = device
 	s.errText = ""
 	s.seq++
@@ -140,33 +191,38 @@ func (s *Session) Stop() {
 func (s *Session) Info() Info {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	lines := s.buffer.size
+	if s.paused {
+		lines = len(s.frozen)
+	}
 	return Info{
 		Running: s.running,
 		Port:    s.device,
 		Error:   s.errText,
-		Lines:   s.buffer.size,
+		Lines:   lines,
 		Total:   s.total,
 		Seq:     s.seq,
 		Paused:  s.paused,
 	}
 }
 
-// Lines 按时间顺序返回缓冲区副本。
+// Lines 按时间顺序返回当前可见的日志副本；暂停时返回暂停瞬间的冻结快照。
 func (s *Session) Lines() []Line {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.buffer.snapshot()
+	return s.visibleLocked()
 }
 
-// Clear 清空当前缓冲区，不清零累计行数。
+// Clear 清空当前缓冲区与暂停快照，不清零累计行数。
 func (s *Session) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.buffer.clear()
+	s.frozen = nil
 	s.seq++
 }
 
-// SetPaused 设置是否暂停入缓冲，暂停期间仍继续读取串口。
+// SetPaused 设置是否暂停显示；暂停期间仍继续读取并写入环形缓冲。
 func (s *Session) SetPaused(paused bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -174,11 +230,21 @@ func (s *Session) SetPaused(paused bool) {
 		return
 	}
 	s.paused = paused
+	if paused {
+		s.frozen = s.buffer.snapshot()
+	} else {
+		s.frozen = nil
+	}
 	s.seq++
 }
 
-// Export 将当前缓冲区导出为 UTF-8 文本文件，并自动创建父目录。
+// Export 将当前可见日志导出为 UTF-8 文本文件，并自动创建父目录。
 func (s *Session) Export(path string) error {
+	return ExportLines(path, s.Lines())
+}
+
+// ExportLines 将指定日志行导出为 UTF-8 文本文件，并自动创建父目录。
+func ExportLines(path string, lines []Line) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("导出路径不能为空")
 	}
@@ -188,7 +254,6 @@ func (s *Session) Export(path string) error {
 		}
 	}
 
-	lines := s.Lines()
 	file, err := os.Create(path)
 	if err != nil {
 		return fmt.Errorf("创建日志文件失败: %w", err)
@@ -240,6 +305,8 @@ func (s *Session) readLoop(ctx context.Context, p *serial.Port, device string, d
 	s.mu.Lock()
 	if s.port == p {
 		s.running = false
+		s.paused = false
+		s.frozen = nil
 		s.port = nil
 		s.cancel = nil
 		if errText != "" {
@@ -255,10 +322,16 @@ func (s *Session) record(line Line) {
 	defer s.mu.Unlock()
 	s.total++
 	s.seq++
-	if s.paused {
-		return
-	}
 	s.buffer.push(line)
+}
+
+func (s *Session) visibleLocked() []Line {
+	if !s.paused {
+		return s.buffer.snapshot()
+	}
+	out := make([]Line, len(s.frozen))
+	copy(out, s.frozen)
+	return out
 }
 
 func readLines(ctx context.Context, r io.Reader, sink func(Line)) error {

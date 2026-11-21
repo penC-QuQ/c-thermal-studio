@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"c-thermal-studio/internal/app"
+	"c-thermal-studio/internal/prefs"
 	"c-thermal-studio/internal/ui/common"
 )
 
@@ -53,6 +54,93 @@ func (p *Page) deviceCard(c *ui.Context, snap app.SettingsSnapshot, online bool)
 			common.Hint(c, "正在读取设备参数，读取完成前暂不能修改。")
 		}
 	})
+}
+
+func (p *Page) appearanceCard(c *ui.Context) {
+	p.syncAppearance()
+	common.Card(c).Children(func() {
+		common.SectionTitle(c, "应用外观", "主题、关闭行为与设备状态通知，修改后立即保存并生效")
+
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "主题").FontSize(13)
+				common.Muted(c, "跟随系统外观，或固定为浅色 / 深色")
+			})
+			idx := p.themeIndex
+			ui.Segmented(c, &idx, "跟随系统", "浅色", "深色").Label("主题")
+			if idx != p.themeIndex {
+				p.themeIndex = idx
+				p.savePrefs(func(store *prefs.Store) error {
+					return store.SetTheme(themeAt(idx))
+				})
+			}
+		})
+
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "关闭到托盘").FontSize(13)
+				common.Muted(c, "点击关闭按钮时隐藏主窗口，继续在后台监控设备")
+			})
+			if ui.Switch(c, &p.closeToTray).Label("关闭到托盘").Changed() {
+				p.savePrefs(func(store *prefs.Store) error {
+					return store.SetCloseToTray(p.closeToTray)
+				})
+			}
+		})
+
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "设备通知").FontSize(13)
+				common.Muted(c, "设备连接、断开或进入 Bootloader 时发送系统通知")
+			})
+			if ui.Switch(c, &p.notifyDevice).Label("设备通知").Changed() {
+				p.savePrefs(func(store *prefs.Store) error {
+					return store.SetNotifyDevice(p.notifyDevice)
+				})
+			}
+		})
+	})
+}
+
+func (p *Page) syncAppearance() {
+	pr := prefs.Default()
+	if p.prefs != nil {
+		pr = p.prefs.Get()
+	}
+	p.themeIndex = themeIndex(pr.Theme)
+	p.closeToTray = pr.CloseToTray
+	p.notifyDevice = pr.NotifyDevice
+}
+
+func (p *Page) savePrefs(save func(*prefs.Store) error) {
+	if p.prefs == nil {
+		return
+	}
+	if err := save(p.prefs); err != nil {
+		p.app.Notify(app.NoticeWarning, "保存应用偏好失败: "+err.Error())
+	}
+}
+
+func themeIndex(theme prefs.Theme) int {
+	switch theme.Normalized() {
+	case prefs.ThemeLight:
+		return 1
+	case prefs.ThemeDark:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func themeAt(index int) prefs.Theme {
+	switch index {
+	case 1:
+		return prefs.ThemeLight
+	case 2:
+		return prefs.ThemeDark
+	default:
+		return prefs.ThemeSystem
+	}
 }
 
 func (p *Page) overlayCard(c *ui.Context, editing bool) {

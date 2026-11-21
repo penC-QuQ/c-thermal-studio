@@ -6,6 +6,7 @@ import (
 	"c-thermal-studio/internal/protocol"
 	"c-thermal-studio/internal/transport"
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -116,8 +117,8 @@ func TestLivePrepareFlashAndUpgrade(t *testing.T) {
 	waitOnline(t, dev, "刷写后设备恢复上线")
 
 	st := dev.Status()
-	if st.Version != "1.0" {
-		t.Fatalf("刷写后固件版本异常: %q，期望 1.0", st.Version)
+	if !firmwareVersionAtLeast(st.Version, 1, 0) {
+		t.Fatalf("刷写后固件版本异常: %q，期望 >= 1.0", st.Version)
 	}
 	if st.Width != 320 || st.Height != 240 {
 		t.Fatalf("刷写后分辨率异常: %dx%d", st.Width, st.Height)
@@ -151,6 +152,17 @@ func TestLiveHandleRelease(t *testing.T) {
 	dev.Resume()
 	t.Cleanup(dev.Stop)
 	waitOnline(t, dev, "恢复管理后重新上线")
+}
+
+func firmwareVersionAtLeast(version string, major, minor int) bool {
+	var gotMajor, gotMinor int
+	if _, err := fmt.Sscanf(version, "%d.%d", &gotMajor, &gotMinor); err != nil {
+		return false
+	}
+	if gotMajor != major {
+		return gotMajor > major
+	}
+	return gotMinor >= minor
 }
 
 func waitOnline(t *testing.T, dev *app.Device, what string) {

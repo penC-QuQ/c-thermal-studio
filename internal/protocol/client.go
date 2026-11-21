@@ -59,6 +59,7 @@ type DeviceInfo struct {
 	PixelFormat  uint8
 	VersionMajor uint8
 	VersionMinor uint8
+	Caps         DeviceCaps
 }
 
 func (d DeviceInfo) Version() string {
@@ -124,13 +125,17 @@ func (c *Client) Ping() (DeviceInfo, error) {
 	if err != nil {
 		return DeviceInfo{}, err
 	}
-	return DeviceInfo{
+	info := DeviceInfo{
 		Width:        binary.LittleEndian.Uint16(resp[4:6]),
 		Height:       binary.LittleEndian.Uint16(resp[6:8]),
 		PixelFormat:  resp[8],
 		VersionMajor: resp[9],
 		VersionMinor: resp[10],
-	}, nil
+	}
+	if len(resp) >= 12 {
+		info.Caps = DeviceCaps(resp[11])
+	}
+	return info, nil
 }
 
 // RebootToBootloader 让设备重启进入 UF2 Bootloader。

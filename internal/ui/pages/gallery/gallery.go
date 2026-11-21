@@ -1,10 +1,13 @@
 package gallery
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -14,11 +17,23 @@ import (
 	"c-thermal-studio/internal/ui/common"
 )
 
-const thumbLimit = 300
+const (
+	thumbLimit = 300
+
+	minViewZoom     = 1
+	maxViewZoom     = 16
+	defaultViewZoom = 8
+	defaultViewW    = 284
+	defaultViewH    = 213
+	defaultSourceW  = 32
+	defaultSourceH  = 24
+)
 
 var (
-	zoomLabels = []string{"4×", "8×", "16×"}
-	zoomScales = []int{4, 8, 16}
+	zoomLabels   = []string{"4×", "8×", "16×"}
+	zoomScales   = []int{4, 8, 16}
+	formatLabels = []string{"PNG", "JPG"}
+	formatValues = []string{"png", "jpg"}
 )
 
 type Page struct {
@@ -31,27 +46,54 @@ type Page struct {
 	items   []gal.Item
 	scanErr string
 
-	grid   ui.GridState
-	chosen int
+	grid      ui.GridState
+	chosen    int
+	selection ui.Selection[string]
 
 	thumbs    map[string]*ui.Bitmap
 	thumbErrs map[string]string
 
 	zoom int
 
-	busy     bool
-	busyText string
+	sideMode int
+
+	viewPath   string
+	viewZoom   float32
+	viewPanX   float32
+	viewPanY   float32
+	viewW      float32
+	viewH      float32
+	viewSrcW   int
+	viewSrcH   int
+	viewDrag   bool
+	dragX      float32
+	dragY      float32
+	wheelAccum float32
+
+	batchFormat    int
+	batchZoom      int
+	batchOutDir    string
+	batchOverwrite bool
+
+	busy      bool
+	busyText  string
+	progress  float64
+	jobCancel context.CancelFunc
+	jobSeq    uint64
 
 	confirmDelete bool
 }
 
 func New(a *app.App) *Page {
 	return &Page{
-		app:       a,
-		chosen:    -1,
-		zoom:      1,
-		thumbs:    map[string]*ui.Bitmap{},
-		thumbErrs: map[string]string{},
+		app:            a,
+		chosen:         -1,
+		zoom:           1,
+		thumbs:         map[string]*ui.Bitmap{},
+		thumbErrs:      map[string]string{},
+		batchZoom:      1,
+		batchOutDir:    exportDir(),
+		batchOverwrite: false,
 	}
 }
 
@@ -64,11 +106,21 @@ func (p *Page) View(c *ui.Context) {
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Padding(20).Gap(16).Children(func() {
 		ui.Column(c).Grow(1).Gap(14).Children(func() {
 			p.toolbar(c)
+			if p.scanErr == "" && len(p.items) > 0 {
+				p.selectionBar(c)
+			}
 			p.content(c)
 		})
-		ui.Column(c).Width(320).FillHeight().Children(func() {
+		ui.Column(c).Width(320).FillHeight().Gap(10).Children(func() {
+			ui.Segmented(c.Key("gallery-side-mode"), &p.sideMode, "详情", "批量操作").FillEqually().Label("右侧面板")
 			ui.Scroll(c).Grow(1).Children(func() {
-				p.detail(c)
+				ui.Column(c).FillWidth().Children(func() {
+					if p.sideMode == 1 {
+						p.batchCard(c)
+					} else {
+						p.detail(c)
+					}
+				})
 			})
 		})
 	})
@@ -83,6 +135,7 @@ func (p *Page) detect() {
 		p.root = ""
 		p.items = nil
 		p.chosen = -1
+		p.selection.Clear()
 		p.scanErr = err.Error()
 		p.clearThumbs()
 		p.choice = ""
@@ -104,6 +157,7 @@ func (p *Page) scanRoot(root string, keepPath string) {
 	if err != nil {
 		p.items = nil
 		p.chosen = -1
+		p.selection.Clear()
 		p.scanErr = err.Error()
 		p.clearThumbs()
 		return
@@ -137,6 +191,26 @@ func (p *Page) setItems(items []gal.Item, keepPath string) {
 			}
 		}
 	}
+	p.pruneSelection()
+}
+
+func (p *Page) pruneSelection() {
+	if p.selection.Len() == 0 {
+		return
+	}
+	alive := make(map[string]struct{}, len(p.items))
+	for _, item := range p.items {
+		alive[item.Path] = struct{}{}
+	}
+	var stale []string
+	for path := range p.selection.All() {
+		if _, ok := alive[path]; !ok {
+			stale = append(stale, path)
+		}
+	}
+	for _, path := range stale {
+		p.selection.Remove(path)
+	}
 }
 
 func (p *Page) clearThumbs() {
@@ -159,11 +233,47 @@ func (p *Page) selectedPath() string {
 	return item.Path
 }
 
+func (p *Page) selectedItems() []gal.Item {
+	if p.selection.Len() == 0 {
+		return nil
+	}
+	items := make([]gal.Item, 0, p.selection.Len())
+	for _, item := range p.items {
+		if p.selection.Has(item.Path) {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func (p *Page) selectAll() {
+	for _, item := range p.items {
+		p.selection.Add(item.Path)
+	}
+	if p.chosen < 0 && len(p.items) > 0 {
+		p.chosen = 0
+	}
+}
+
 func (p *Page) scale() int {
 	if p.zoom < 0 || p.zoom >= len(zoomScales) {
 		return zoomScales[1]
 	}
 	return zoomScales[p.zoom]
+}
+
+func (p *Page) batchScale() int {
+	if p.batchZoom < 0 || p.batchZoom >= len(zoomScales) {
+		return zoomScales[1]
+	}
+	return zoomScales[p.batchZoom]
+}
+
+func (p *Page) batchFormatValue() string {
+	if p.batchFormat < 0 || p.batchFormat >= len(formatValues) {
+		return formatValues[0]
+	}
+	return formatValues[p.batchFormat]
 }
 
 func (p *Page) thumb(item gal.Item) (*ui.Bitmap, string) {
@@ -243,7 +353,40 @@ func (p *Page) subtitle() string {
 	if p.root == "" {
 		return "未检测到可移动磁盘，请插入设备 SD 卡后重新扫描"
 	}
-	return fmt.Sprintf("自动检测的可移动磁盘 · 共 %d 张热图", len(p.items))
+	return fmt.Sprintf("共 %d 张热图 · 已选 %d 张 · 支持批量导出与原图归档",
+		len(p.items), p.selection.Len())
+}
+
+func (p *Page) selectionBar(c *ui.Context) {
+	t := c.Theme()
+	selected := p.selection.Len()
+	ui.Row(c).Padding(8, 12).Gap(10).AlignItems(ui.Center).Radius(8).
+		Background(t.Surface).Border(1, t.Border).Children(func() {
+		ui.Icon(c, common.IconImage).FontSize(14).TextColor(t.Accent)
+		ui.Text(c, fmt.Sprintf("已选择 %d / %d 张", selected, len(p.items))).
+			FontSize(12).Bold().
+			Tooltip("Ctrl+单击多选，Shift+单击连选，Ctrl+A 全选")
+
+		all := ui.Button(c, "全选").Key("gallery-select-all").Padding(5, 12)
+		all.Disabled(p.busy || selected == len(p.items))
+		if all.Clicked() {
+			p.selectAll()
+		}
+
+		clearBtn := ui.Button(c, "清除选择").Key("gallery-select-clear").Padding(5, 12)
+		clearBtn.Disabled(p.busy || selected == 0)
+		if clearBtn.Clicked() {
+			p.selection.Clear()
+		}
+
+		batch := ui.Button(c, "批量操作").Key("gallery-batch-open").Padding(5, 12)
+		batch.Disabled(p.busy)
+		if batch.Clicked() {
+			p.sideMode = 1
+		}
+
+		ui.Spacer(c)
+	})
 }
 
 func (p *Page) content(c *ui.Context) {
@@ -278,9 +421,10 @@ func (p *Page) emptyState(c *ui.Context, svg *ui.SVG, title, desc, action string
 func (p *Page) gridView(c *ui.Context) {
 	t := c.Theme()
 	p.grid.Selected = &p.chosen
+	p.grid.Selection = &p.selection
 	p.grid.Key = func(i int) any {
 		if i < 0 || i >= len(p.items) {
-			return i
+			return ""
 		}
 		return p.items[i].Path
 	}
@@ -311,7 +455,7 @@ func (p *Page) gridView(c *ui.Context) {
 func (p *Page) detail(c *ui.Context) {
 	t := c.Theme()
 	common.Card(c).Children(func() {
-		common.SectionTitle(c, "热图详情", "点击左侧缩略图查看，可按倍率放大导出为 PNG")
+		common.SectionTitle(c, "热图详情", "点击左侧缩略图查看，滚轮缩放，拖动平移")
 
 		item, ok := p.selected()
 		if !ok {
@@ -322,13 +466,24 @@ func (p *Page) detail(c *ui.Context) {
 			})
 			return
 		}
+		if p.viewPath != item.Path {
+			p.resetView(item.Path)
+		}
 
 		bmp, decodeErr := p.thumb(item)
+		cursor := ui.CursorGrab
+		if p.viewDrag {
+			cursor = ui.CursorGrabbing
+		}
 		preview := ui.Box(c).FillWidth().AspectRatio(4.0/3.0).Radius(8).
-			Background(ui.Hex("#0a0a0d")).Border(1, t.Border).Clip().Center()
+			Background(ui.Hex("#0a0a0d")).Border(1, t.Border).Clip().
+			Cursor(cursor).Tooltip("滚轮缩放 1×–16×，拖动平移，双击复位")
+		preview.HandleInput(func(ev ui.InputEvent) bool {
+			return p.zoomInput(ev)
+		})
 		if bmp != nil {
-			preview.Children(func() {
-				ui.Image(c, bmp).Fill().Fit(ui.Contain)
+			preview.Draw(func(pr *ui.Painter, r ui.Rect) {
+				p.drawZoom(pr, r, bmp)
 			})
 		} else {
 			preview.Children(func() {
@@ -340,6 +495,12 @@ func (p *Page) detail(c *ui.Context) {
 				})
 			})
 		}
+
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("查看 %s", viewZoomLabel(p.viewZoom))).FontSize(12).Bold()
+			ui.Spacer(c)
+			common.Muted(c, "滚轮缩放 · 拖动平移")
+		})
 
 		common.KV(c, "文件名", item.Name)
 		common.KV(c, "文件大小", common.FormatBytes(item.Size))
@@ -373,7 +534,105 @@ func (p *Page) detail(c *ui.Context) {
 		if p.busy {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Spinner(c)
-				ui.Text(c, p.busyText).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				ui.Text(c, p.busyText).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+				if p.jobCancel != nil {
+					if ui.Button(c, "取消").Key("gallery-cancel").Padding(4, 10).Clicked() {
+						p.cancelJob()
+					}
+				}
+			})
+			if p.jobCancel != nil {
+				ui.Progress(c, p.progress).TextColor(t.Accent)
+			}
+		}
+	})
+}
+
+func (p *Page) batchCard(c *ui.Context) {
+	t := c.Theme()
+	selected := p.selection.Len()
+	total := len(p.items)
+	busy := p.busy
+
+	common.Card(c).Children(func() {
+		common.SectionTitle(c, "批量导出与原图归档", "多选后批量导出 PNG/JPG，或复制 SD 卡原始 BMP")
+
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "格式").FontSize(12).TextColor(t.TextMuted).Width(44)
+			seg := ui.Segmented(c.Key("gallery-batch-format"), &p.batchFormat, formatLabels...)
+			seg.FillEqually().Grow(1).Label("批量导出格式")
+			seg.Disabled(busy)
+		})
+
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "倍率").FontSize(12).TextColor(t.TextMuted).Width(44)
+			seg := ui.Segmented(c.Key("gallery-batch-scale"), &p.batchZoom, zoomLabels...)
+			seg.FillEqually().Grow(1).Label("批量导出倍率")
+			seg.Disabled(busy)
+		})
+		common.Muted(c, fmt.Sprintf("最近邻放大 %d 倍，单张输出 %d × %d 像素",
+			p.batchScale(), 32*p.batchScale(), 24*p.batchScale()))
+
+		ui.Column(c).Gap(6).Children(func() {
+			ui.Text(c, "导出目录").FontSize(12).TextColor(t.TextMuted)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, p.batchOutDir).Font("monospace").FontSize(11).
+					TextColor(t.TextMuted).Grow(1).SingleLine().Tooltip(p.batchOutDir)
+				choose := ui.Button(c, "选择…").Key("gallery-batch-dir").Padding(5, 12)
+				choose.Disabled(busy)
+				if choose.Clicked() {
+					p.chooseBatchDir()
+				}
+			})
+		})
+
+		overwrite := ui.Checkbox(c.Key("gallery-batch-overwrite"), &p.batchOverwrite, "覆盖同名文件")
+		overwrite.Disabled(busy)
+
+		ui.Row(c).Gap(8).Children(func() {
+			exportSelected := ui.PrimaryButton(c, fmt.Sprintf("导出选中 (%d)", selected)).
+				Key("gallery-batch-export").Grow(1).Padding(7, 10)
+			exportSelected.Disabled(busy || selected == 0)
+			if exportSelected.Clicked() {
+				p.startBatchExport(p.selectedItems())
+			}
+
+			exportAll := ui.Button(c, fmt.Sprintf("导出全部 (%d)", total)).
+				Key("gallery-batch-export-all").Grow(1).Padding(7, 10)
+			exportAll.Disabled(busy || total == 0)
+			if exportAll.Clicked() {
+				p.startBatchExport(append([]gal.Item(nil), p.items...))
+			}
+		})
+
+		ui.Divider(c)
+
+		ui.Row(c).Gap(8).Children(func() {
+			archiveSelected := ui.Button(c, fmt.Sprintf("归档选中 (%d)", selected)).
+				Key("gallery-archive-selected").Grow(1).Padding(7, 10)
+			archiveSelected.Disabled(busy || selected == 0)
+			if archiveSelected.Clicked() {
+				p.startArchive(p.selectedItems())
+			}
+
+			archiveAll := ui.Button(c, fmt.Sprintf("归档全部 (%d)", total)).
+				Key("gallery-archive-all").Grow(1).Padding(7, 10)
+			archiveAll.Disabled(busy || total == 0)
+			if archiveAll.Clicked() {
+				p.startArchive(append([]gal.Item(nil), p.items...))
+			}
+		})
+		common.Muted(c, "原图归档到 图片\\C-thermal\\archive\\<yyyyMMdd-HHmmss>\\，文件名保持不变。")
+
+		if busy && p.jobCancel != nil {
+			ui.Divider(c)
+			ui.Progress(c, p.progress).TextColor(t.Accent)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, p.busyText).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+				cancel := ui.Button(c, "取消").Key("gallery-cancel").Padding(5, 12)
+				if cancel.Clicked() {
+					p.cancelJob()
+				}
 			})
 		}
 	})
@@ -410,6 +669,9 @@ func (p *Page) export(item gal.Item, scale int) {
 		return
 	}
 	p.busy, p.busyText = true, "正在导出 "+item.Name+"…"
+	p.progress, p.jobCancel = 0, nil
+	p.jobSeq++
+	seq := p.jobSeq
 	lib := gal.NewLibrary(p.root)
 	name := strings.TrimSuffix(item.Name, filepath.Ext(item.Name)) + ".png"
 
@@ -434,6 +696,9 @@ func (p *Page) export(item gal.Item, scale int) {
 		}
 
 		mygo.RunOnMain(func() {
+			if p.jobSeq != seq {
+				return
+			}
 			p.busy, p.busyText = false, ""
 			switch {
 			case err != nil:
@@ -451,6 +716,9 @@ func (p *Page) deleteItem(item gal.Item) {
 		return
 	}
 	p.busy, p.busyText = true, "正在删除 "+item.Name+"…"
+	p.progress, p.jobCancel = 0, nil
+	p.jobSeq++
+	seq := p.jobSeq
 	lib := gal.NewLibrary(p.root)
 	path := item.Path
 
@@ -465,6 +733,9 @@ func (p *Page) deleteItem(item gal.Item) {
 		}
 
 		mygo.RunOnMain(func() {
+			if p.jobSeq != seq {
+				return
+			}
 			p.busy, p.busyText = false, ""
 			switch {
 			case err != nil:
@@ -478,6 +749,7 @@ func (p *Page) deleteItem(item gal.Item) {
 				p.chosen = -1
 				delete(p.thumbs, path)
 				delete(p.thumbErrs, path)
+				p.pruneSelection()
 				p.app.Notify(app.NoticeSuccess, "已删除热图: "+item.Name)
 			}
 			p.redraw()
@@ -496,6 +768,342 @@ func (p *Page) dropItem(path string) {
 	p.chosen = -1
 	delete(p.thumbs, path)
 	delete(p.thumbErrs, path)
+	p.selection.Remove(path)
+	if p.viewPath == path {
+		p.resetView("")
+	}
+}
+
+func (p *Page) chooseBatchDir() {
+	if p.busy {
+		return
+	}
+	p.busy, p.busyText = true, "正在等待目录选择…"
+	p.progress, p.jobCancel = 0, nil
+	p.jobSeq++
+	seq := p.jobSeq
+	win := p.app.Window()
+	start := p.batchOutDir
+	if strings.TrimSpace(start) == "" {
+		start = exportDir()
+	}
+
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      win,
+			Title:       "选择导出目录",
+			ButtonLabel: "选择",
+			DefaultPath: start,
+			Directory:   true,
+		})
+		mygo.RunOnMain(func() {
+			if p.jobSeq != seq {
+				return
+			}
+			p.busy, p.busyText = false, ""
+			switch {
+			case err != nil:
+				p.app.Notify(app.NoticeError, "选择导出目录失败: "+err.Error())
+			case len(paths) > 0 && paths[0] != "":
+				p.batchOutDir = paths[0]
+			}
+			p.redraw()
+		})
+	}()
+}
+
+func (p *Page) startBatchExport(items []gal.Item) {
+	if p.busy || len(items) == 0 {
+		return
+	}
+	outDir := strings.TrimSpace(p.batchOutDir)
+	if outDir == "" {
+		p.app.Notify(app.NoticeError, "请先选择批量导出目录")
+		return
+	}
+	opts := gal.ExportOptions{
+		Scale:     p.batchScale(),
+		Format:    p.batchFormatValue(),
+		OutDir:    outDir,
+		Overwrite: p.batchOverwrite,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.jobSeq++
+	seq := p.jobSeq
+	p.busy, p.busyText = true, fmt.Sprintf("正在导出 0/%d…", len(items))
+	p.progress, p.jobCancel = 0, cancel
+	p.redraw()
+
+	go func() {
+		defer cancel()
+		result, err := gal.ExportManyContext(ctx, items, opts, func(done, total int) {
+			mygo.RunOnMain(func() {
+				if p.jobSeq != seq {
+					return
+				}
+				p.progress = float64(done) / float64(total)
+				p.busyText = fmt.Sprintf("正在导出 %d/%d…", done, total)
+				p.redraw()
+			})
+		})
+		mygo.RunOnMain(func() {
+			if p.jobSeq != seq {
+				return
+			}
+			p.finishJob()
+			switch {
+			case err != nil:
+				p.app.Notify(app.NoticeError, "批量导出失败: "+err.Error())
+			case result.Canceled:
+				p.app.Notify(app.NoticeWarning,
+					fmt.Sprintf("批量导出已取消，已完成 %d/%d 张", result.Done, result.Total))
+			case len(result.Failed) > 0:
+				p.app.Notify(app.NoticeWarning, fmt.Sprintf(
+					"批量导出完成：成功 %d 张，失败 %d 张。%v",
+					result.Succeeded, len(result.Failed), result.FirstError()))
+			default:
+				p.app.Notify(app.NoticeSuccess,
+					fmt.Sprintf("已导出 %d 张热图到 %s", result.Succeeded, outDir))
+			}
+			p.redraw()
+		})
+	}()
+}
+
+func (p *Page) startArchive(items []gal.Item) {
+	if p.busy || len(items) == 0 {
+		return
+	}
+	base, err := gal.DefaultArchiveDir(time.Now())
+	if err != nil {
+		p.app.Notify(app.NoticeError, "无法确定归档目录: "+err.Error())
+		return
+	}
+	archiveDir := uniqueArchiveDir(base)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	p.jobSeq++
+	seq := p.jobSeq
+	p.busy, p.busyText = true, fmt.Sprintf("正在归档 0/%d…", len(items))
+	p.progress, p.jobCancel = 0, cancel
+	p.redraw()
+
+	go func() {
+		defer cancel()
+		result, err := gal.ArchiveManyContext(ctx, items, archiveDir, func(done, total int) {
+			mygo.RunOnMain(func() {
+				if p.jobSeq != seq {
+					return
+				}
+				p.progress = float64(done) / float64(total)
+				p.busyText = fmt.Sprintf("正在归档 %d/%d…", done, total)
+				p.redraw()
+			})
+		})
+		mygo.RunOnMain(func() {
+			if p.jobSeq != seq {
+				return
+			}
+			p.finishJob()
+			switch {
+			case err != nil:
+				p.app.Notify(app.NoticeError, "原图归档失败: "+err.Error())
+			case result.Canceled:
+				p.app.Notify(app.NoticeWarning,
+					fmt.Sprintf("原图归档已取消，已完成 %d/%d 张", result.Done, result.Total))
+			case len(result.Failed) > 0:
+				p.app.Notify(app.NoticeWarning, fmt.Sprintf(
+					"原图归档完成：成功 %d 张，失败 %d 张。%v",
+					result.Succeeded, len(result.Failed), result.FirstError()))
+			default:
+				p.app.Notify(app.NoticeSuccess,
+					fmt.Sprintf("已归档 %d 张原图到 %s", result.Succeeded, archiveDir))
+			}
+			p.redraw()
+		})
+	}()
+}
+
+func (p *Page) cancelJob() {
+	if p.jobCancel == nil {
+		return
+	}
+	p.jobCancel()
+	p.busyText = "正在取消…"
+	p.redraw()
+}
+
+func (p *Page) finishJob() {
+	p.jobSeq++
+	p.busy, p.busyText = false, ""
+	p.progress, p.jobCancel = 0, nil
+}
+
+func (p *Page) resetView(path string) {
+	p.viewPath = path
+	p.viewZoom = defaultViewZoom
+	p.viewPanX, p.viewPanY = 0, 0
+	p.viewDrag = false
+	p.wheelAccum = 0
+}
+
+func (p *Page) resetZoom() {
+	p.viewZoom = defaultViewZoom
+	p.viewPanX, p.viewPanY = 0, 0
+	p.viewDrag = false
+	p.wheelAccum = 0
+}
+
+func (p *Page) zoomInput(ev ui.InputEvent) bool {
+	switch ev.Kind {
+	case ui.InputScroll:
+		p.ensureViewGeometry()
+		steps := float32(0)
+		if ev.Precise {
+			p.wheelAccum += ev.DY
+			for p.wheelAccum <= -40 {
+				steps++
+				p.wheelAccum += 40
+			}
+			for p.wheelAccum >= 40 {
+				steps--
+				p.wheelAccum -= 40
+			}
+		} else if ev.DY < 0 {
+			steps = 1
+		} else if ev.DY > 0 {
+			steps = -1
+		}
+		if steps != 0 {
+			p.zoomAt(ev.X, ev.Y, p.viewZoom+steps)
+		}
+		return true
+	case ui.InputZoom:
+		z := float32(math.Round(float64(p.viewZoom * ev.Scale)))
+		p.zoomAt(ev.X, ev.Y, z)
+		return true
+	case ui.InputPointerDown:
+		if ev.Button != 0 {
+			return false
+		}
+		if ev.Clicks >= 2 {
+			p.resetZoom()
+			return true
+		}
+		p.viewDrag = true
+		p.dragX, p.dragY = ev.X, ev.Y
+		return true
+	case ui.InputPointerMove:
+		if !p.viewDrag {
+			return false
+		}
+		p.panBy(ev.X-p.dragX, ev.Y-p.dragY)
+		p.dragX, p.dragY = ev.X, ev.Y
+		return true
+	case ui.InputPointerUp:
+		if !p.viewDrag {
+			return false
+		}
+		p.viewDrag = false
+		return true
+	}
+	return false
+}
+
+func (p *Page) ensureViewGeometry() {
+	if p.viewW <= 0 {
+		p.viewW = defaultViewW
+	}
+	if p.viewH <= 0 {
+		p.viewH = defaultViewH
+	}
+	if p.viewSrcW <= 0 {
+		p.viewSrcW = defaultSourceW
+	}
+	if p.viewSrcH <= 0 {
+		p.viewSrcH = defaultSourceH
+	}
+}
+
+func (p *Page) zoomAt(x, y, z float32) {
+	p.ensureViewGeometry()
+	z = clampFloat(z, minViewZoom, maxViewZoom)
+	if z == p.viewZoom {
+		return
+	}
+
+	old := p.viewZoom
+	if old <= 0 {
+		old = 1
+	}
+	dwOld := float32(p.viewSrcW) * old
+	dhOld := float32(p.viewSrcH) * old
+	ox := p.originX(dwOld)
+	oy := p.originY(dhOld)
+	srcX := (x - ox) / old
+	srcY := (y - oy) / old
+
+	p.viewZoom = z
+	dwNew := float32(p.viewSrcW) * z
+	dhNew := float32(p.viewSrcH) * z
+	if dwNew <= p.viewW {
+		p.viewPanX = 0
+	} else {
+		p.viewPanX = clampFloat(x-srcX*z, p.viewW-dwNew, 0)
+	}
+	if dhNew <= p.viewH {
+		p.viewPanY = 0
+	} else {
+		p.viewPanY = clampFloat(y-srcY*z, p.viewH-dhNew, 0)
+	}
+	p.wheelAccum = 0
+}
+
+func (p *Page) panBy(dx, dy float32) {
+	p.ensureViewGeometry()
+	dw := float32(p.viewSrcW) * p.viewZoom
+	dh := float32(p.viewSrcH) * p.viewZoom
+	p.viewPanX = clampFloat(p.viewPanX+dx, minFloat(p.viewW-dw, 0), 0)
+	p.viewPanY = clampFloat(p.viewPanY+dy, minFloat(p.viewH-dh, 0), 0)
+}
+
+func (p *Page) originX(width float32) float32 {
+	if width <= p.viewW {
+		return (p.viewW - width) / 2
+	}
+	return clampFloat(p.viewPanX, p.viewW-width, 0)
+}
+
+func (p *Page) originY(height float32) float32 {
+	if height <= p.viewH {
+		return (p.viewH - height) / 2
+	}
+	return clampFloat(p.viewPanY, p.viewH-height, 0)
+}
+
+func (p *Page) drawZoom(pr *ui.Painter, r ui.Rect, bmp *ui.Bitmap) {
+	srcW, srcH := bmp.Size()
+	if srcW <= 0 || srcH <= 0 || r.W <= 0 || r.H <= 0 {
+		return
+	}
+	p.viewW, p.viewH = r.W, r.H
+	p.viewSrcW, p.viewSrcH = srcW, srcH
+	p.viewZoom = clampFloat(p.viewZoom, minViewZoom, maxViewZoom)
+
+	dw := float32(srcW) * p.viewZoom
+	dh := float32(srcH) * p.viewZoom
+	p.viewPanX = clampFloat(p.viewPanX, minFloat(p.viewW-dw, 0), 0)
+	p.viewPanY = clampFloat(p.viewPanY, minFloat(p.viewH-dh, 0), 0)
+
+	ox := p.originX(dw)
+	oy := p.originY(dh)
+	pr.Clip(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: r.H}, 8, func() {
+		pr.ImageRegion(bmp,
+			ui.Rect{W: float32(srcW), H: float32(srcH)},
+			ui.Rect{X: r.X + ox, Y: r.Y + oy, W: dw, H: dh},
+			ui.ImageOptions{})
+	})
 }
 
 func (p *Page) openFolder() {
@@ -521,6 +1129,43 @@ func exportDir() string {
 		return "."
 	}
 	return filepath.Join(home, "Pictures", "C-thermal", "exports")
+}
+
+func uniqueArchiveDir(base string) string {
+	if _, err := os.Stat(base); os.IsNotExist(err) {
+		return base
+	}
+	for i := 2; i < 1000; i++ {
+		candidate := fmt.Sprintf("%s-%d", base, i)
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+	return base
+}
+
+func viewZoomLabel(z float32) string {
+	return fmt.Sprintf("%.0f×", z)
+}
+
+func clampFloat(v, lo, hi float32) float32 {
+	if hi < lo {
+		lo, hi = hi, lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func minFloat(a, b float32) float32 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func hasRoot(roots []string, root string) bool {

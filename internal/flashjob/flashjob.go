@@ -33,12 +33,15 @@ const (
 
 // Snapshot 是升级作业当前状态的副本。
 type Snapshot struct {
-	State   State
-	File    string
-	Log     []string
-	Error   string
-	Version string
-	Seq     uint64
+	State        State
+	File         string
+	Log          []string
+	Error        string
+	Version      string
+	Seq          uint64
+	BytesWritten int64
+	Total        int64
+	Stopping     bool
 }
 
 type flashFunc func(context.Context, string, uf2.FlashOptions) (protocol.DeviceInfo, error)
@@ -46,25 +49,29 @@ type flashFunc func(context.Context, string, uf2.FlashOptions) (protocol.DeviceI
 type run struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	done   chan struct{}
 	file   string
 	bin    bool
 	flash  flashFunc
 
+	canceled    bool
 	tempDir     string
 	cleanupOnce sync.Once
 }
 
 // Job 是可后台执行并轮询进度的 UF2 升级作业。
 type Job struct {
-	mu      sync.Mutex
-	state   State
-	file    string
-	logs    []string
-	errMsg  string
-	version string
-	seq     uint64
-	active  *run
-	flash   flashFunc
+	mu           sync.Mutex
+	state        State
+	file         string
+	logs         []string
+	errMsg       string
+	version      string
+	seq          uint64
+	bytesWritten int64
+	total        int64
+	active       *run
+	flash        flashFunc
 }
 
 // New 创建处于 Idle 状态的升级作业。
@@ -94,6 +101,7 @@ func (j *Job) Start(path string) error {
 	r := &run{
 		ctx:    ctx,
 		cancel: cancel,
+		done:   make(chan struct{}),
 		file:   filepath.Clean(path),
 		bin:    ext == ".bin",
 		flash:  j.flash,
@@ -101,8 +109,12 @@ func (j *Job) Start(path string) error {
 
 	j.mu.Lock()
 	if j.active != nil {
+		stopping := j.active.canceled
 		j.mu.Unlock()
 		cancel()
+		if stopping {
+			return fmt.Errorf("升级正在停止，请稍候再试")
+		}
 		return fmt.Errorf("升级正在进行中，请等待完成或取消后再试")
 	}
 	j.active = r
@@ -110,6 +122,8 @@ func (j *Job) Start(path string) error {
 	j.logs = nil
 	j.errMsg = ""
 	j.version = ""
+	j.bytesWritten = 0
+	j.total = 0
 	j.state = Converting
 	if !r.bin {
 		j.state = Flashing
@@ -121,7 +135,7 @@ func (j *Job) Start(path string) error {
 	return nil
 }
 
-// Cancel 取消正在进行的升级。
+// Cancel 取消正在进行的升级，并等待写协程真正退出。
 func (j *Job) Cancel() {
 	j.mu.Lock()
 	r := j.active
@@ -129,28 +143,30 @@ func (j *Job) Cancel() {
 		j.mu.Unlock()
 		return
 	}
-	j.active = nil
-	j.state = Canceled
-	j.errMsg = ""
-	j.version = ""
-	j.appendLocked("升级已取消")
+	r.canceled = true
+	done := r.done
 	j.mu.Unlock()
+
 	r.cancel()
+	<-done
 }
 
-// Snapshot 返回当前状态与日志副本。
+// Snapshot 返回当前状态、进度与日志副本。
 func (j *Job) Snapshot() Snapshot {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	logs := make([]string, len(j.logs))
 	copy(logs, j.logs)
 	return Snapshot{
-		State:   j.state,
-		File:    j.file,
-		Log:     logs,
-		Error:   j.errMsg,
-		Version: j.version,
-		Seq:     j.seq,
+		State:        j.state,
+		File:         j.file,
+		Log:          logs,
+		Error:        j.errMsg,
+		Version:      j.version,
+		Seq:          j.seq,
+		BytesWritten: j.bytesWritten,
+		Total:        j.total,
+		Stopping:     j.active != nil && j.active.canceled,
 	}
 }
 
@@ -158,6 +174,18 @@ func (j *Job) run(r *run) {
 	defer func() {
 		j.cleanup(r)
 		r.cancel()
+
+		j.mu.Lock()
+		if j.active == r {
+			j.state = Canceled
+			j.errMsg = ""
+			j.version = ""
+			j.appendLocked("升级已取消")
+			j.seq++
+			j.active = nil
+		}
+		j.mu.Unlock()
+		close(r.done)
 	}()
 
 	if r.ctx.Err() != nil {
@@ -197,13 +225,20 @@ func (j *Job) run(r *run) {
 		j.conclude(r, Canceled, "", "", "升级已取消")
 		return
 	}
-	if !j.markFlashing(r) {
+	total := int64(0)
+	if info, err := os.Stat(uf2Path); err == nil {
+		total = info.Size()
+	}
+	if !j.markFlashing(r, total) {
 		return
 	}
 
 	info, err := r.flash(r.ctx, uf2Path, uf2.FlashOptions{
 		Log: func(line string) {
 			j.appendLog(r, line)
+		},
+		Progress: func(written, total int64) {
+			j.setProgress(r, written, total)
 		},
 	})
 	if err != nil {
@@ -220,15 +255,35 @@ func (j *Job) run(r *run) {
 	j.conclude(r, Done, "", version, fmt.Sprintf("升级完成，固件 %s", version))
 }
 
-func (j *Job) markFlashing(r *run) bool {
+func (j *Job) markFlashing(r *run, total int64) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.active != r {
 		return false
 	}
 	j.state = Flashing
+	j.total = total
 	j.appendLocked("开始写入 UF2...")
 	return true
+}
+
+func (j *Job) setProgress(r *run, written, total int64) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.active != r {
+		return
+	}
+	if total > 0 {
+		j.total = total
+	}
+	if written < 0 {
+		written = 0
+	}
+	if j.total > 0 && written > j.total {
+		written = j.total
+	}
+	j.bytesWritten = written
+	j.seq++
 }
 
 func (j *Job) conclude(r *run, state State, errMsg, version, message string) {
@@ -238,6 +293,12 @@ func (j *Job) conclude(r *run, state State, errMsg, version, message string) {
 	if j.active != r {
 		j.mu.Unlock()
 		return
+	}
+	if r.canceled {
+		state = Canceled
+		errMsg = ""
+		version = ""
+		message = "升级已取消"
 	}
 	j.state = state
 	j.errMsg = errMsg

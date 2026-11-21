@@ -141,8 +141,15 @@ func TestSessionPauseClearAndTotal(t *testing.T) {
 
 	s.SetPaused(false)
 	feed("three\n")
-	if got := texts(s.Lines()); len(got) != 3 || got[2] != "three" {
+	got := texts(s.Lines())
+	want := []string{"one", "two", "paused-1", "paused-2", "three"}
+	if len(got) != len(want) {
 		t.Fatalf("resumed lines = %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("resumed lines = %v, want %v", got, want)
+		}
 	}
 
 	s.Clear()
@@ -160,6 +167,51 @@ func TestSessionPauseClearAndTotal(t *testing.T) {
 	}
 	if info = s.Info(); info.Total != 6 {
 		t.Fatalf("total after clear = %d, want 6", info.Total)
+	}
+}
+
+func TestSessionClearWhilePaused(t *testing.T) {
+	s := New()
+	s.record(Line{At: time.Now(), Text: "before"})
+	s.SetPaused(true)
+	s.record(Line{At: time.Now(), Text: "hidden"})
+
+	if info := s.Info(); info.Lines != 1 || info.Total != 2 {
+		t.Fatalf("paused info = %+v", info)
+	}
+	if got := texts(s.Lines()); len(got) != 1 || got[0] != "before" {
+		t.Fatalf("paused lines = %v", got)
+	}
+
+	s.Clear()
+	if info := s.Info(); info.Lines != 0 || info.Total != 2 {
+		t.Fatalf("after clear info = %+v", info)
+	}
+	if got := s.Lines(); len(got) != 0 {
+		t.Fatalf("after clear lines = %v", texts(got))
+	}
+
+	s.record(Line{At: time.Now(), Text: "hidden-after-clear"})
+	if got := s.Lines(); len(got) != 0 {
+		t.Fatalf("暂停期间仍应显示冻结快照: %v", texts(got))
+	}
+
+	s.SetPaused(false)
+	if got := texts(s.Lines()); len(got) != 1 || got[0] != "hidden-after-clear" {
+		t.Fatalf("resumed lines = %v", got)
+	}
+}
+
+func TestSessionPauseSnapshotIsCopy(t *testing.T) {
+	s := New()
+	s.record(Line{At: time.Now(), Text: "live"})
+	s.SetPaused(true)
+	s.record(Line{At: time.Now(), Text: "hidden"})
+
+	lines := s.Lines()
+	lines[0].Text = "mutated"
+	if got := s.Lines()[0].Text; got != "live" {
+		t.Fatalf("暂停快照被外部修改: %q", got)
 	}
 }
 
@@ -216,6 +268,86 @@ func TestSessionExport(t *testing.T) {
 func TestSessionExportEmptyPath(t *testing.T) {
 	if err := New().Export("  "); err == nil {
 		t.Fatal("Export with blank path should fail")
+	}
+	if err := ExportLines("  ", nil); err == nil {
+		t.Fatal("ExportLines with blank path should fail")
+	}
+}
+
+func TestExportLinesUsesGivenLines(t *testing.T) {
+	at := time.Date(2026, 11, 21, 9, 0, 0, 0, time.Local)
+	path := filepath.Join(t.TempDir(), "selected.log")
+	lines := []Line{
+		{At: at, Text: "[Warning] skip"},
+		{At: at.Add(time.Second), Text: "[Error] failed"},
+	}
+	if err := ExportLines(path, lines); err != nil {
+		t.Fatalf("ExportLines: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	want := "[2026-11-21 09:00:00.000] [Warning] skip\n[2026-11-21 09:00:01.000] [Error] failed\n"
+	if string(data) != want {
+		t.Fatalf("export content = %q, want %q", string(data), want)
+	}
+}
+
+func TestSessionExportPausedSnapshot(t *testing.T) {
+	s := New()
+	s.record(Line{At: time.Now(), Text: "visible"})
+	s.SetPaused(true)
+	s.record(Line{At: time.Now(), Text: "hidden"})
+
+	path := filepath.Join(t.TempDir(), "paused.log")
+	if err := s.Export(path); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(data), "hidden") || !strings.Contains(string(data), "visible") {
+		t.Fatalf("暂停导出应仅包含冻结快照: %q", string(data))
+	}
+}
+
+func TestDetectLevel(t *testing.T) {
+	tests := []struct {
+		text string
+		want Level
+	}{
+		{"[Info]  (log.c) (task) : ok", LevelInfo},
+		{"[Warning]  (log.c) (task) : low", LevelWarning},
+		{"[Error]  (log.c) (task) : failed", LevelError},
+		{"  [Error] indented", LevelError},
+		{"plain log_printf output", LevelAll},
+		{"", LevelAll},
+	}
+	for _, tt := range tests {
+		if got := DetectLevel(tt.text); got != tt.want {
+			t.Errorf("DetectLevel(%q) = %v, want %v", tt.text, got, tt.want)
+		}
+	}
+}
+
+func TestLevelMatches(t *testing.T) {
+	if !LevelAll.Matches(LevelAll) || !LevelAll.Matches(LevelError) {
+		t.Fatal("全部级别应匹配任意行")
+	}
+	if !LevelInfo.Matches(LevelInfo) || LevelInfo.Matches(LevelWarning) {
+		t.Fatal("信息级别匹配不正确")
+	}
+	if !LevelWarning.Matches(LevelWarning) || LevelWarning.Matches(LevelError) {
+		t.Fatal("警告级别匹配不正确")
+	}
+	if !LevelError.Matches(LevelError) || LevelError.Matches(LevelInfo) {
+		t.Fatal("错误级别匹配不正确")
+	}
+	if LevelInfo.String() != "信息" || LevelWarning.String() != "警告" ||
+		LevelError.String() != "错误" || LevelAll.String() != "全部" {
+		t.Fatal("级别名称不正确")
 	}
 }
 

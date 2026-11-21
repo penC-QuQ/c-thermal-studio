@@ -36,7 +36,19 @@ func Theme(isDark bool) *ui.Theme {
 }
 
 func ApplyTheme(c *ui.Context) {
-	c.SetTheme(Theme(c.Theme().Dark))
+	ApplyThemeFor(c, "system")
+}
+
+// ApplyThemeFor 按 system/light/dark 选择主题并安装到当前帧。
+func ApplyThemeFor(c *ui.Context, mode string) {
+	dark := c.Theme().Dark
+	switch mode {
+	case "light":
+		dark = false
+	case "dark":
+		dark = true
+	}
+	c.SetTheme(Theme(dark))
 }
 
 func SuccessColor(t *ui.Theme) ui.Color { return t.Success }

@@ -19,6 +19,7 @@ import (
 
 const (
 	autoPort  = "自动检测"
+	allLevels = "全部级别"
 	pollEvery = 300 * time.Millisecond
 )
 
@@ -27,6 +28,8 @@ type logRow struct {
 	text string
 	key  string
 }
+
+var levelOptions = []string{allLevels, "信息", "警告", "错误"}
 
 type Page struct {
 	app     *app.App
@@ -37,9 +40,11 @@ type Page struct {
 	portChoice  string
 	portErr     string
 
-	filter   string
-	filtered []logRow
-	list     ui.ListState
+	filter      string
+	levelChoice string
+	filtered    []logRow
+	matched     []logview.Line
+	list        ui.ListState
 
 	startErr string
 }
@@ -50,6 +55,7 @@ func New(a *app.App) *Page {
 		session:     logview.New(),
 		portOptions: []string{autoPort},
 		portChoice:  autoPort,
+		levelChoice: allLevels,
 	}
 	p.loadPorts()
 	return p
@@ -122,13 +128,19 @@ func (p *Page) toolbar(c *ui.Context) {
 				Disabled(info.Lines == 0).Clicked() {
 				p.session.Clear()
 				p.filtered = nil
+				p.matched = nil
 				p.list = ui.ListState{}
 				c.Invalidate()
 			}
 
-			if common.ToolButton(c, common.IconSave, "导出").Key("logs-export").
+			if common.ToolButton(c, common.IconSave, "导出筛选").Key("logs-export").
+				Disabled(len(p.filtered) == 0).Clicked() {
+				p.export(p.matched, "导出筛选后的日志", "-filtered")
+			}
+
+			if common.ToolButton(c, common.IconSave, "导出全部").Key("logs-export-all").
 				Disabled(info.Lines == 0).Clicked() {
-				p.export()
+				p.export(p.session.Lines(), "导出全部日志", "")
 			}
 		})
 
@@ -141,6 +153,13 @@ func (p *Page) statusRow(c *ui.Context, info logview.Info, paused bool) {
 	t := c.Theme()
 
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+		level := ui.Select(c.Key("logs-level"), &p.levelChoice, levelOptions).
+			Width(120).Label("日志级别")
+		if level.Changed() {
+			p.applyFilter(p.session.Lines())
+			p.list = ui.ListState{}
+		}
+
 		field := ui.SearchField(c.Key("logs-search"), &p.filter).
 			Placeholder("过滤日志关键字（不区分大小写）").
 			Label("过滤串口日志").Grow(1).MaxWidth(420)
@@ -169,7 +188,7 @@ func (p *Page) statusRow(c *ui.Context, info logview.Info, paused bool) {
 		}
 		common.Muted(c, "端口 "+port)
 		common.Muted(c, fmt.Sprintf("累计 %d 行", info.Total))
-		if strings.TrimSpace(p.filter) != "" {
+		if p.filterActive() {
 			common.Muted(c, fmt.Sprintf("匹配 %d 行", len(p.filtered)))
 		}
 
@@ -203,9 +222,9 @@ func (p *Page) logArea(c *ui.Context) {
 		}
 		title := "暂无日志"
 		desc := "连接 C-thermal 后点击「开始监视」，固件输出会实时显示在这里。"
-		if strings.TrimSpace(p.filter) != "" {
+		if p.filterActive() {
 			title = "没有匹配的日志"
-			desc = "没有包含该关键字的日志，清空搜索框可显示全部内容。"
+			desc = "当前关键字或级别没有匹配的日志，清空筛选条件可显示全部内容。"
 		}
 		common.EmptyState(c, common.IconLogs, title, desc)
 	})
@@ -213,11 +232,17 @@ func (p *Page) logArea(c *ui.Context) {
 
 func (p *Page) applyFilter(lines []logview.Line) {
 	query := strings.ToLower(strings.TrimSpace(p.filter))
+	level := p.selectedLevel()
 	rows := p.filtered[:0]
+	matched := p.matched[:0]
 	for i := range lines {
+		if !level.Matches(lines[i].Level()) {
+			continue
+		}
 		if query != "" && !strings.Contains(strings.ToLower(lines[i].Text), query) {
 			continue
 		}
+		matched = append(matched, lines[i])
 		rows = append(rows, logRow{
 			at:   "[" + lines[i].At.Format("15:04:05.000") + "]",
 			text: lines[i].Text,
@@ -225,6 +250,24 @@ func (p *Page) applyFilter(lines []logview.Line) {
 		})
 	}
 	p.filtered = rows
+	p.matched = matched
+}
+
+func (p *Page) selectedLevel() logview.Level {
+	switch p.levelChoice {
+	case "信息":
+		return logview.LevelInfo
+	case "警告":
+		return logview.LevelWarning
+	case "错误":
+		return logview.LevelError
+	default:
+		return logview.LevelAll
+	}
+}
+
+func (p *Page) filterActive() bool {
+	return strings.TrimSpace(p.filter) != "" || p.selectedLevel() != logview.LevelAll
 }
 
 func (p *Page) start(c *ui.Context) {
@@ -238,11 +281,19 @@ func (p *Page) start(c *ui.Context) {
 	c.Invalidate()
 }
 
-func (p *Page) export() {
+func (p *Page) export(lines []logview.Line, title, suffix string) {
+	if len(lines) == 0 {
+		p.app.Notify(app.NoticeWarning, "没有可导出的日志行")
+		return
+	}
+
+	snapshot := make([]logview.Line, len(lines))
+	copy(snapshot, lines)
+
 	path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
 		Parent:      p.app.Window(),
-		Title:       "导出串口日志",
-		DefaultPath: defaultExportPath(),
+		Title:       title,
+		DefaultPath: defaultExportPath(suffix),
 		Filters:     []mygo.FileFilter{{Name: "日志文件", Extensions: []string{"log"}}},
 	})
 	if err != nil {
@@ -256,7 +307,7 @@ func (p *Page) export() {
 		path += ".log"
 	}
 	go func() {
-		if err := p.session.Export(path); err != nil {
+		if err := logview.ExportLines(path, snapshot); err != nil {
 			p.app.Notify(app.NoticeError, "导出日志失败: "+err.Error())
 			return
 		}
@@ -320,7 +371,7 @@ func portLabel(port serial.PortInfo) string {
 	return port.Device + " · " + description
 }
 
-func defaultExportPath() string {
+func defaultExportPath(suffix string) string {
 	dir, err := mygo.App.Path(mygo.PathDocuments)
 	if err != nil || dir == "" {
 		if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
@@ -329,6 +380,6 @@ func defaultExportPath() string {
 			dir = "."
 		}
 	}
-	name := "cthermal-" + time.Now().Format("20060102-150405") + ".log"
+	name := "cthermal-" + time.Now().Format("20060102-150405") + suffix + ".log"
 	return filepath.Join(dir, "C-thermal", "logs", name)
 }

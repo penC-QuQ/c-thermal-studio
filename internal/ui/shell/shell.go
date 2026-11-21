@@ -1,12 +1,17 @@
 package shell
 
 import (
+	"log/slog"
+	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"c-thermal-studio/internal/app"
+	"c-thermal-studio/internal/prefs"
 	"c-thermal-studio/internal/ui/common"
+	"c-thermal-studio/internal/ui/pages/analysis"
 	"c-thermal-studio/internal/ui/pages/camera"
 	"c-thermal-studio/internal/ui/pages/dashboard"
 	"c-thermal-studio/internal/ui/pages/firmware"
@@ -18,30 +23,78 @@ import (
 
 type Shell struct {
 	app       *app.App
+	prefs     *prefs.Store
+	tray      *mygo.Tray
 	dashboard *dashboard.Page
 	screen    *screen.Page
 	camera    *camera.Page
+	analysis  *analysis.Page
 	gallery   *gallery.Page
 	logs      *logs.Page
 	firmware  *firmware.Page
 	settings  *settings.Page
+
+	lastPage string
+
+	quitting atomic.Bool
+
+	deviceKnown     bool
+	deviceState     app.ConnState
+	lastNotifyState app.ConnState
+	lastNotifyAt    time.Time
+	notifyReadyAt   time.Time
 }
 
-func New(a *app.App) *Shell {
-	return &Shell{
+func New(a *app.App, store *prefs.Store) *Shell {
+	s := &Shell{
 		app:       a,
+		prefs:     store,
 		dashboard: dashboard.New(a),
 		screen:    screen.New(a),
 		camera:    camera.New(a),
+		analysis:  analysis.New(a),
 		gallery:   gallery.New(a),
 		logs:      logs.New(a),
 		firmware:  firmware.New(a),
-		settings:  settings.New(a),
+		settings:  settings.New(a, store),
 	}
+	if store != nil {
+		store.OnChange(func(p prefs.Prefs) {
+			s.applyThemePreference(p.Theme)
+		})
+	}
+	return s
+}
+
+// Attach 绑定主窗口，注册关闭策略、托盘、系统唤醒与退出监听。
+func (s *Shell) Attach(w *mygo.Window) {
+	if w == nil {
+		return
+	}
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		s.quitting.Store(true)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		s.quitting.Store(false)
+	})
+	w.OnClose(func(e *mygo.CloseEvent) {
+		if s.tray != nil && shouldHideOnClose(s.preferences().CloseToTray, s.quitting.Load()) {
+			e.PreventDefault()
+			w.Hide()
+		}
+	})
+	w.SetWindowButtonsTheme(s.themeSource())
+	s.setupTray()
+	mygo.Power.OnResume(func() {
+		s.app.Dev.Reconnect()
+	})
+	s.initDeviceState()
+	s.notifyReadyAt = time.Now().Add(deviceNotifyStartupGrace)
 }
 
 func (s *Shell) View(c *ui.Context) {
-	common.ApplyTheme(c)
+	common.ApplyThemeFor(c, string(s.preferences().Theme))
+	s.observeDevice()
 	t := c.Theme()
 
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
@@ -50,6 +103,7 @@ func (s *Shell) View(c *ui.Context) {
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 			s.header(c)
 			ui.Box(c).Grow(1).MinHeight(0).Background(t.Background).Children(func() {
+				s.syncPageLifecycle()
 				switch s.app.Page() {
 				case app.PageDashboard:
 					s.dashboard.View(c)
@@ -57,6 +111,8 @@ func (s *Shell) View(c *ui.Context) {
 					s.screen.View(c)
 				case app.PageCamera:
 					s.camera.View(c)
+				case app.PageAnalysis:
+					s.analysis.View(c)
 				case app.PageGallery:
 					s.gallery.View(c)
 				case app.PageLogs:
@@ -72,6 +128,20 @@ func (s *Shell) View(c *ui.Context) {
 			s.noticeBar(c)
 		})
 	})
+}
+
+func (s *Shell) syncPageLifecycle() {
+	page := s.app.Page()
+	if page == s.lastPage {
+		return
+	}
+	if s.lastPage == app.PageAnalysis {
+		s.analysis.Deactivate()
+	}
+	if page == app.PageAnalysis {
+		s.analysis.Activate()
+	}
+	s.lastPage = page
 }
 
 func (s *Shell) sidebar(c *ui.Context) {
@@ -96,6 +166,7 @@ func (s *Shell) sidebar(c *ui.Context) {
 					ui.SidebarItem(c, app.PageDashboard, common.IconDashboard, "概览")
 					ui.SidebarItem(c, app.PageScreen, common.IconScreen, "设备屏幕")
 					ui.SidebarItem(c, app.PageCamera, common.IconCamera, "热成像预览")
+					ui.SidebarItem(c, app.PageAnalysis, common.IconAnalysis, "热成像分析")
 				})
 				ui.SidebarSection(c, "设备数据", nil, func() {
 					ui.SidebarItem(c, app.PageGallery, common.IconGallery, "SD 卡相册")
@@ -164,7 +235,7 @@ func (s *Shell) header(c *ui.Context) {
 				ui.Icon(c, common.IconMenu).FontSize(16).TextColor(t.Text)
 			})
 			menuBtn.Menu(func(m *ui.Menu) {
-				buildAppUIMenu(s.app, m)
+				buildAppUIMenu(s, m)
 			})
 
 			w := s.app.Window()
@@ -278,5 +349,133 @@ func stateColor(c *ui.Context, st app.ConnState) ui.Color {
 		return t.Accent
 	default:
 		return t.TextMuted
+	}
+}
+
+func (s *Shell) preferences() prefs.Prefs {
+	if s.prefs == nil {
+		return prefs.Default()
+	}
+	return s.prefs.Get()
+}
+
+func (s *Shell) themeSource() mygo.ThemeSource {
+	return mygo.ThemeSource(s.preferences().Theme.Normalized())
+}
+
+func (s *Shell) applyThemePreference(theme prefs.Theme) {
+	src := mygo.ThemeSource(theme.Normalized())
+	mygo.Theme.SetSource(src)
+	if w := s.app.Window(); w != nil {
+		w.SetWindowButtonsTheme(src)
+		w.Invalidate()
+	}
+}
+
+// Quit 先标记主动退出，避免关闭到托盘拦截窗口关闭。
+func (s *Shell) Quit() {
+	s.quitting.Store(true)
+	mygo.App.Quit()
+}
+
+func (s *Shell) ShowWindow() {
+	w := s.app.Window()
+	if w == nil {
+		return
+	}
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	w.Show()
+	w.Focus()
+}
+
+func (s *Shell) HideWindow() {
+	if w := s.app.Window(); w != nil {
+		w.Hide()
+	}
+}
+
+func shouldHideOnClose(closeToTray, quitting bool) bool {
+	return closeToTray && !quitting
+}
+
+func (s *Shell) initDeviceState() {
+	if s.app == nil {
+		return
+	}
+	s.deviceState = s.app.Dev.Status().State
+	s.deviceKnown = true
+}
+
+func (s *Shell) observeDevice() {
+	if s.app == nil {
+		return
+	}
+	st := s.app.Dev.Status()
+	if !s.deviceKnown {
+		s.deviceKnown = true
+		s.deviceState = st.State
+		return
+	}
+	prev := s.deviceState
+	s.deviceState = st.State
+	if prev == st.State {
+		return
+	}
+	s.notifyDeviceState(prev, st, time.Now())
+}
+
+const (
+	deviceNotifyDedupe       = 2 * time.Second
+	deviceNotifyStartupGrace = 2 * time.Second
+)
+
+func shouldNotifyDevice(prev, next, last app.ConnState, lastAt, now time.Time, enabled bool) bool {
+	if !enabled || prev == next || next == app.StateConnecting {
+		return false
+	}
+	return !(next == last && now.Sub(lastAt) < deviceNotifyDedupe)
+}
+
+func (s *Shell) notifyDeviceState(prev app.ConnState, st app.Status, now time.Time) {
+	if !s.notifyReadyAt.IsZero() && now.Before(s.notifyReadyAt) {
+		return
+	}
+	if !shouldNotifyDevice(prev, st.State, s.lastNotifyState, s.lastNotifyAt, now, s.preferences().NotifyDevice) {
+		return
+	}
+	s.lastNotifyState = st.State
+	s.lastNotifyAt = now
+
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:    "cthermal-device-state",
+		Title: "C-thermal Studio",
+		Body:  deviceMessage(st),
+		Group: "device",
+	})
+	n.OnClick(func() {
+		s.ShowWindow()
+	})
+	go func() {
+		if err := n.Show(); err != nil {
+			slog.Debug("设备状态通知未显示", "err", err)
+		}
+	}()
+}
+
+func deviceMessage(st app.Status) string {
+	switch st.State {
+	case app.StateOnline:
+		if st.Version != "" {
+			return "设备已连接（App 在线 v" + st.Version + "）"
+		}
+		return "设备已连接（App 在线）"
+	case app.StateBootloader:
+		return "设备已进入 UF2 Bootloader，可以开始固件升级"
+	case app.StateDisconnected:
+		return "设备已断开，请检查 USB 连接"
+	default:
+		return "设备连接中…"
 	}
 }

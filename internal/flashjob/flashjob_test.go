@@ -139,6 +139,100 @@ func TestStartAfterCancel(t *testing.T) {
 	}
 }
 
+func TestProgressAndTotalSnapshot(t *testing.T) {
+	j := New()
+	j.flash = func(_ context.Context, _ string, opts uf2.FlashOptions) (protocol.DeviceInfo, error) {
+		opts.Progress(256, 1024)
+		return protocol.DeviceInfo{VersionMajor: 1, VersionMinor: 2}, nil
+	}
+	path := writeFile(t, "firmware.uf2", make([]byte, 1024))
+	if err := j.Start(path); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+
+	snap := waitState(t, j, Done)
+	if snap.BytesWritten != 256 || snap.Total != 1024 {
+		t.Fatalf("进度 = %d/%d，期望 256/1024", snap.BytesWritten, snap.Total)
+	}
+	if snap.Stopping {
+		t.Fatal("完成状态不应标记停止中")
+	}
+}
+
+func TestCancelWaitsForWorkerExit(t *testing.T) {
+	j := New()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	j.flash = func(context.Context, string, uf2.FlashOptions) (protocol.DeviceInfo, error) {
+		close(started)
+		<-release
+		return protocol.DeviceInfo{}, nil
+	}
+	path := writeFile(t, "firmware.uf2", []byte("uf2"))
+	if err := j.Start(path); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	waitSignal(t, started, "后台升级未启动")
+
+	canceled := make(chan struct{})
+	go func() {
+		j.Cancel()
+		close(canceled)
+	}()
+
+	select {
+	case <-canceled:
+		t.Fatal("写协程未退出时 Cancel 不应返回")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	waitSignal(t, canceled, "Cancel 未等待写协程退出")
+
+	snap := j.Snapshot()
+	if snap.State != Canceled || snap.Stopping {
+		t.Fatalf("取消后快照 = %+v，期望 Canceled 且不在停止中", snap)
+	}
+}
+
+func TestStartRejectedWhileStopping(t *testing.T) {
+	j := New()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	j.flash = func(context.Context, string, uf2.FlashOptions) (protocol.DeviceInfo, error) {
+		close(started)
+		<-release
+		return protocol.DeviceInfo{}, nil
+	}
+	path := writeFile(t, "firmware.uf2", []byte("uf2"))
+	if err := j.Start(path); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	waitSignal(t, started, "后台升级未启动")
+
+	canceled := make(chan struct{})
+	go func() {
+		j.Cancel()
+		close(canceled)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !j.Snapshot().Stopping {
+		if time.Now().After(deadline) {
+			t.Fatal("快照未进入停止中状态")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	err := j.Start(path)
+	if err == nil || !strings.Contains(err.Error(), "正在停止") {
+		t.Fatalf("停止中 Start 错误 = %v，期望正在停止", err)
+	}
+
+	close(release)
+	waitSignal(t, canceled, "Cancel 未完成")
+}
+
 func TestSuccessSnapshotIsCopy(t *testing.T) {
 	j := New()
 	j.flash = func(_ context.Context, _ string, opts uf2.FlashOptions) (protocol.DeviceInfo, error) {

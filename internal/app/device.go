@@ -296,6 +296,21 @@ func (d *Device) GrabScreen(ctx context.Context) (*image.RGBA, error) {
 	return img, nil
 }
 
+func (d *Device) GrabThermal(ctx context.Context) (*protocol.ThermalFrame, error) {
+	client := d.Client()
+	if client == nil {
+		return nil, ErrOffline
+	}
+	frame, err := client.GetThermalFrame(ctx)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	d.st.LastSeen = time.Now()
+	d.mu.Unlock()
+	return frame, nil
+}
+
 func (d *Device) PressKey(ctx context.Context, key protocol.Key, count int) error {
 	client := d.Client()
 	if client == nil {

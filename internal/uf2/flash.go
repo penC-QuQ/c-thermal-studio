@@ -2,7 +2,9 @@ package uf2
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,12 +20,13 @@ const (
 	appPollInterval       = 500 * time.Millisecond
 )
 
-// FlashOptions 配置 UF2 升级的卷标、超时与日志输出。
+// FlashOptions 配置 UF2 升级的卷标、超时、日志与写入进度。
 type FlashOptions struct {
 	VolumeLabel   string
 	MountTimeout  time.Duration
 	ReturnTimeout time.Duration
 	Log           func(string)
+	Progress      func(written, total int64)
 }
 
 // FlashUF2File 通过 C-THERMAL 大容量盘写入 UF2，并等待 App 恢复后返回设备信息。
@@ -45,6 +48,9 @@ func FlashUF2File(ctx context.Context, uf2Path string, opts FlashOptions) (proto
 	if len(payload) == 0 {
 		return protocol.DeviceInfo{}, fmt.Errorf("UF2 文件为空: %s", uf2Path)
 	}
+	if err := ValidateUF2(payload); err != nil {
+		return protocol.DeviceInfo{}, fmt.Errorf("UF2 文件校验失败: %w", err)
+	}
 
 	root, err := FindVolumeByLabel(opts.VolumeLabel)
 	if err != nil {
@@ -62,9 +68,16 @@ func FlashUF2File(ctx context.Context, uf2Path string, opts FlashOptions) (proto
 	dest := filepath.Join(root, filepath.Base(uf2Path))
 	logf(fmt.Sprintf("拷贝 %s（%d 字节）-> %s", filepath.Base(uf2Path), len(payload), dest))
 
-	copyErr := writeUF2(dest, payload, logf)
+	copyErr := writeUF2(ctx, dest, payload, logf, opts.Progress)
 	if copyErr != nil {
-		logf(fmt.Sprintf("拷贝过程设备已复位（可忽略）: %v", copyErr))
+		if errors.Is(copyErr, context.Canceled) {
+			logf("UF2 写入已取消")
+		} else {
+			logf(fmt.Sprintf("拷贝过程设备已复位（可忽略）: %v", copyErr))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return protocol.DeviceInfo{}, fmt.Errorf("UF2 写入已取消: %w", err)
 	}
 
 	if !WaitForVolumeGone(ctx, opts.VolumeLabel, defaultUnmountTimeout) {
@@ -102,15 +115,42 @@ func (o FlashOptions) logFunc() func(string) {
 	return o.Log
 }
 
-func writeUF2(dest string, payload []byte, logf func(string)) error {
+func writeUF2(ctx context.Context, dest string, payload []byte, logf func(string), progress func(int64, int64)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	file, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("打开目标文件 %s 失败: %w", dest, err)
 	}
 
-	written, err := file.Write(payload)
-	if err == nil && written != len(payload) {
-		err = fmt.Errorf("写入不完整: 期望 %d 字节, 实际 %d 字节", len(payload), written)
+	total := int64(len(payload))
+	written := int64(0)
+	for offset := 0; offset < len(payload); offset += BlockSize {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		end := offset + BlockSize
+		if end > len(payload) {
+			end = len(payload)
+		}
+		n, writeErr := file.Write(payload[offset:end])
+		written += int64(n)
+		if progress != nil {
+			progress(written, total)
+		}
+		if writeErr == nil && n != end-offset {
+			writeErr = io.ErrShortWrite
+		}
+		if writeErr != nil {
+			err = writeErr
+			break
+		}
+	}
+
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err == nil {
 		err = file.Sync()

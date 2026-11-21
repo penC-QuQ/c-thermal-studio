@@ -1,12 +1,20 @@
 package camera
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows/registry"
 
@@ -15,6 +23,16 @@ import (
 	"c-thermal-studio/internal/serial"
 	"c-thermal-studio/internal/ui/common"
 	"c-thermal-studio/internal/uvc"
+)
+
+const (
+	previewWidth  = 640
+	previewHeight = 480
+)
+
+var (
+	scaleLabels = []string{"最近邻", "双线性", "双三次"}
+	scaleModes  = []uvc.ScaleMode{uvc.Nearest, uvc.Bilinear, uvc.Bicubic}
 )
 
 type channels struct {
@@ -35,10 +53,10 @@ type Page struct {
 	app     *app.App
 	checked channels
 
-	live         bool
-	liveApplied  bool
-	pixelated    bool
-	pixelApplied bool
+	live        bool
+	liveApplied bool
+	scaleIdx    int
+	scaleMode   uvc.ScaleMode
 
 	sess        *session
 	starting    bool
@@ -50,22 +68,33 @@ type Page struct {
 	pendingGrab bool
 	grabbing    bool
 
-	bmp          *ui.Bitmap
-	bmpWidth     int
-	bmpHeight    int
-	bmpPixelated bool
-	lastFrame    *image.RGBA
-	seq          uint64
-	frameTime    time.Duration
-	frameAt      time.Time
+	bmp       *ui.Bitmap
+	bmpWidth  int
+	bmpHeight int
+	bmpScale  uvc.ScaleMode
+	lastFrame *image.RGBA
+	seq       uint64
+	frameTime time.Duration
+	frameAt   time.Time
+	frameBusy bool
+	frameErr  string
+	frameNote string
+
+	rec         uvc.Recorder
+	recLimit    time.Duration
+	recStopping bool
+	recDone     chan struct{}
+	recErr      string
+	recNote     string
 }
 
 func New(a *app.App) *Page {
-	return &Page{app: a, live: true, pixelated: true, pixelApplied: true}
+	return &Page{app: a, live: true}
 }
 
 func (p *Page) View(c *ui.Context) {
 	p.refreshChannels()
+	p.syncScale()
 	root := common.PageBody(c, func() {
 		p.uvcCard(c)
 		p.previewCard(c)
@@ -73,7 +102,8 @@ func (p *Page) View(c *ui.Context) {
 	})
 	root.OnUnmount(p.shutdown)
 	p.reconcile()
-	if p.live && p.sess != nil && p.sess.cancel != nil {
+	p.tickRecording()
+	if (p.live && p.sess != nil && p.sess.cancel != nil) || p.rec != nil {
 		c.After(time.Second)
 	} else {
 		c.After(2 * time.Second)
@@ -88,17 +118,29 @@ func (p *Page) reconcile() {
 			p.openOrStart()
 		} else {
 			p.stopStream()
+			p.stopRecording(false)
 		}
-		changed = true
-	}
-	if p.pixelated != p.pixelApplied {
-		p.pixelApplied = p.pixelated
-		p.rebuildBitmap()
 		changed = true
 	}
 	if changed {
 		p.refreshWindow()
 	}
+}
+
+func (p *Page) syncScale() {
+	mode := scaleModeAt(p.scaleIdx)
+	if mode == p.scaleMode {
+		return
+	}
+	p.scaleMode = mode
+	p.rebuildBitmap()
+}
+
+func scaleModeAt(idx int) uvc.ScaleMode {
+	if idx < 0 || idx >= len(scaleModes) {
+		return uvc.Nearest
+	}
+	return scaleModes[idx]
 }
 
 func (p *Page) openOrStart() {
@@ -167,6 +209,7 @@ func (p *Page) stopStream() {
 
 func (p *Page) closeSession() {
 	p.stopStream()
+	p.finishRecording()
 	s := p.sess
 	p.sess = nil
 	p.starting = false
@@ -280,6 +323,305 @@ func (p *Page) retry() {
 	p.openOrStart()
 }
 
+func (p *Page) saveFrame() {
+	if p.frameBusy {
+		return
+	}
+	if p.lastFrame == nil {
+		p.frameErr = "暂无可保存的帧，请先打开预览或抓帧"
+		p.frameNote = ""
+		p.refreshWindow()
+		return
+	}
+	path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:      p.app.Window(),
+		Title:       "保存当前帧",
+		DefaultPath: defaultFramePath(),
+		Filters: []mygo.FileFilter{
+			{Name: "PNG 图片", Extensions: []string{"png"}},
+			{Name: "JPEG 图片", Extensions: []string{"jpg", "jpeg"}},
+		},
+	})
+	if err != nil {
+		p.frameErr = "打开保存对话框失败：" + err.Error()
+		p.frameNote = ""
+		p.refreshWindow()
+		return
+	}
+	if path == "" {
+		return
+	}
+	path = ensureFramePath(path)
+	img, mode := p.lastFrame, p.scaleMode
+	p.frameBusy = true
+	p.frameErr = ""
+	p.frameNote = "正在保存 " + filepath.Base(path) + "…"
+	p.refreshWindow()
+	go func() {
+		saveErr := saveFrameFile(path, img, mode)
+		mygo.RunOnMain(func() {
+			p.frameBusy = false
+			if saveErr != nil {
+				p.frameErr = saveErr.Error()
+				p.frameNote = ""
+			} else {
+				p.frameErr = ""
+				p.frameNote = "帧已保存：" + path
+			}
+			p.refreshWindow()
+		})
+	}()
+}
+
+func (p *Page) copyFrame() {
+	if p.frameBusy {
+		return
+	}
+	if p.lastFrame == nil {
+		p.frameErr = "暂无可复制的帧，请先打开预览或抓帧"
+		p.frameNote = ""
+		p.refreshWindow()
+		return
+	}
+	img, mode := p.lastFrame, p.scaleMode
+	p.frameBusy = true
+	p.frameErr = ""
+	p.frameNote = "正在复制当前帧…"
+	p.refreshWindow()
+	go func() {
+		data, err := encodeFramePNG(uvc.ScaleRGBA(img, previewWidth, previewHeight, mode))
+		mygo.RunOnMain(func() {
+			if err == nil {
+				err = mygo.Clipboard.Write(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data))))
+			}
+			p.frameBusy = false
+			if err != nil {
+				p.frameErr = "复制帧失败：" + err.Error()
+				p.frameNote = ""
+			} else {
+				p.frameErr = ""
+				p.frameNote = "当前帧已复制到剪贴板"
+			}
+			p.refreshWindow()
+		})
+	}()
+}
+
+func (p *Page) startRecording() {
+	if p.rec != nil || p.recStopping {
+		return
+	}
+	if p.lastFrame == nil {
+		p.recErr = "暂无可录制的画面，请先打开实时预览或抓帧"
+		p.recNote = ""
+		p.refreshWindow()
+		return
+	}
+	path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:      p.app.Window(),
+		Title:       "保存录制视频",
+		DefaultPath: defaultRecordPath(),
+		Filters: []mygo.FileFilter{
+			{Name: "MP4 视频", Extensions: []string{"mp4"}},
+			{Name: "GIF 动画", Extensions: []string{"gif"}},
+		},
+	})
+	if err != nil {
+		p.recErr = "打开保存对话框失败：" + err.Error()
+		p.recNote = ""
+		p.refreshWindow()
+		return
+	}
+	if path == "" {
+		return
+	}
+	if filepath.Ext(path) == "" {
+		if uvc.FFmpegAvailable() {
+			path += ".mp4"
+		} else {
+			path += ".gif"
+		}
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			p.recErr = "创建录制目录失败：" + err.Error()
+			p.refreshWindow()
+			return
+		}
+	}
+	if !p.live {
+		p.live = true
+		p.liveApplied = true
+		p.openOrStart()
+	}
+	rec, err := uvc.OpenRecorder(path, uvc.RecordConfig{})
+	if err != nil {
+		p.recErr = "无法开始录制：" + err.Error()
+		p.recNote = ""
+		p.refreshWindow()
+		return
+	}
+	p.rec = rec
+	p.recLimit = uvc.DefaultRecordDuration
+	p.recErr = ""
+	p.recNote = fmt.Sprintf("开始录制：%s · %s", rec.Format(), rec.Path())
+	if strings.EqualFold(filepath.Ext(path), ".mp4") && rec.Format() == "GIF" {
+		p.recNote = "未找到 ffmpeg，已回退为 GIF：" + rec.Path()
+	}
+	p.refreshWindow()
+}
+
+func (p *Page) stopRecording(auto bool) {
+	rec := p.rec
+	if rec == nil || p.recStopping {
+		return
+	}
+	p.recStopping = true
+	done := make(chan struct{})
+	p.recDone = done
+	p.refreshWindow()
+	go func() {
+		err := rec.Stop()
+		close(done)
+		mygo.RunOnMain(func() {
+			if p.rec != rec {
+				return
+			}
+			p.rec = nil
+			p.recStopping = false
+			p.recDone = nil
+			p.finishRecordMessage(rec, err, auto)
+			p.refreshWindow()
+		})
+	}()
+}
+
+func (p *Page) tickRecording() {
+	if p.rec == nil || p.recStopping {
+		return
+	}
+	if p.rec.LimitReached() || (p.recLimit > 0 && p.rec.Elapsed() >= p.recLimit) {
+		p.stopRecording(true)
+	}
+}
+
+// finishRecording 在关闭会话或离开页面时同步收尾，避免录制文件半途而废。
+func (p *Page) finishRecording() {
+	if done := p.recDone; done != nil {
+		<-done
+		p.recDone = nil
+	}
+	rec := p.rec
+	if rec == nil {
+		p.recStopping = false
+		return
+	}
+	p.rec = nil
+	p.recStopping = false
+	err := rec.Stop()
+	p.finishRecordMessage(rec, err, false)
+	if err != nil && p.recErr != "" {
+		p.app.Notify(app.NoticeError, p.recErr)
+	}
+}
+
+func (p *Page) finishRecordMessage(rec uvc.Recorder, err error, auto bool) {
+	if err != nil {
+		if p.recErr == "" {
+			if errors.Is(err, uvc.ErrNoFrames) {
+				p.recErr = "录制未捕获到任何帧，未生成有效文件"
+			} else {
+				p.recErr = "结束录制失败：" + err.Error()
+			}
+		}
+		p.recNote = ""
+		return
+	}
+	p.recErr = ""
+	prefix := "录制已保存"
+	if auto {
+		prefix = "已达到录制上限，已自动保存"
+	}
+	p.recNote = fmt.Sprintf("%s：%s · %s · %d 帧 · %s",
+		prefix, rec.Format(), formatElapsed(rec.Elapsed()), rec.Frames(), rec.Path())
+}
+
+func ensureFramePath(path string) string {
+	switch ext := strings.ToLower(filepath.Ext(path)); ext {
+	case ".png", ".jpg", ".jpeg":
+		return path
+	case "":
+		return path + ".png"
+	default:
+		return strings.TrimSuffix(path, filepath.Ext(path)) + ".png"
+	}
+}
+
+func saveFrameFile(path string, src *image.RGBA, mode uvc.ScaleMode) error {
+	img := uvc.ScaleRGBA(src, previewWidth, previewHeight, mode)
+	var data []byte
+	var err error
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".jpg" || ext == ".jpeg" {
+		var buf bytes.Buffer
+		err = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92})
+		data = buf.Bytes()
+	} else {
+		data, err = encodeFramePNG(img)
+	}
+	if err != nil {
+		return fmt.Errorf("编码帧失败：%w", err)
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("创建目录失败：%w", err)
+		}
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return fmt.Errorf("写入帧文件失败：%w", err)
+	}
+	return nil
+}
+
+func encodeFramePNG(img image.Image) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := encoder.Encode(&buf, img); err != nil {
+		return nil, fmt.Errorf("编码 PNG 失败：%w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func defaultFramePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "IMG_" + time.Now().Format("20060102_150405") + ".png"
+	}
+	return filepath.Join(home, "Pictures", "C-thermal", "frames",
+		"IMG_"+time.Now().Format("20060102_150405")+".png")
+}
+
+func defaultRecordPath() string {
+	ext := ".mp4"
+	if !uvc.FFmpegAvailable() {
+		ext = ".gif"
+	}
+	name := "REC_" + time.Now().Format("20060102_150405") + ext
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return name
+	}
+	return filepath.Join(home, "Videos", "C-thermal", name)
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	seconds := int(d / time.Second)
+	return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
+}
+
 func (p *Page) applyFrame(img *image.RGBA, elapsed time.Duration) {
 	if img == nil {
 		return
@@ -288,35 +630,44 @@ func (p *Page) applyFrame(img *image.RGBA, elapsed time.Duration) {
 	if bounds.Dx() <= 0 || bounds.Dy() <= 0 {
 		return
 	}
-	if p.bmp == nil || p.bmpWidth != bounds.Dx() || p.bmpHeight != bounds.Dy() || p.bmpPixelated != p.pixelated {
-		p.bmp = ui.NewBitmap(img)
-		if p.pixelated {
-			p.bmp.Pixelated()
-		}
-		p.bmpWidth, p.bmpHeight = bounds.Dx(), bounds.Dy()
-		p.bmpPixelated = p.pixelated
-	} else {
-		p.bmp.Update(img)
-	}
+	display := uvc.ScaleRGBA(img, previewWidth, previewHeight, p.scaleMode)
+	p.setBitmap(display)
 	p.lastFrame = img
 	p.seq++
 	p.frameTime = elapsed
 	p.frameAt = time.Now()
 	p.width, p.height = bounds.Dx(), bounds.Dy()
+	if p.rec != nil && !p.recStopping {
+		switch err := p.rec.Write(img); {
+		case errors.Is(err, uvc.ErrRecordLimit), errors.Is(err, uvc.ErrRecordStopped):
+			p.stopRecording(true)
+		case err != nil:
+			p.recErr = "录制写入失败：" + err.Error()
+			p.stopRecording(false)
+		case p.rec.LimitReached():
+			p.stopRecording(true)
+		}
+	}
 	p.refreshWindow()
+}
+
+func (p *Page) setBitmap(img *image.RGBA) {
+	if p.bmp == nil || p.bmpWidth != previewWidth || p.bmpHeight != previewHeight || p.bmpScale != p.scaleMode {
+		p.bmp = ui.NewBitmap(img)
+		if p.scaleMode == uvc.Nearest {
+			p.bmp.Pixelated()
+		}
+		p.bmpWidth, p.bmpHeight, p.bmpScale = previewWidth, previewHeight, p.scaleMode
+	} else {
+		p.bmp.Update(img)
+	}
 }
 
 func (p *Page) rebuildBitmap() {
 	if p.lastFrame == nil {
 		return
 	}
-	bounds := p.lastFrame.Bounds()
-	p.bmp = ui.NewBitmap(p.lastFrame)
-	if p.pixelated {
-		p.bmp.Pixelated()
-	}
-	p.bmpWidth, p.bmpHeight = bounds.Dx(), bounds.Dy()
-	p.bmpPixelated = p.pixelated
+	p.setBitmap(uvc.ScaleRGBA(p.lastFrame, previewWidth, previewHeight, p.scaleMode))
 }
 
 func (p *Page) refreshWindow() {
@@ -437,11 +788,23 @@ func (p *Page) previewControls(c *ui.Context) {
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 		ui.Switch(c.Key("camera-live"), &p.live).Label("实时预览")
 		ui.Text(c, "实时预览").FontSize(12).TextColor(t.TextMuted)
-		ui.Switch(c.Key("camera-pixelated"), &p.pixelated).Label("像素风")
-		ui.Text(c, "像素风").FontSize(12).TextColor(t.TextMuted)
+		ui.Segmented(c.Key("camera-scale"), &p.scaleIdx, scaleLabels...).Label("插值")
+		ui.Text(c, "插值").FontSize(12).TextColor(t.TextMuted)
 		ui.Spacer(c)
 		if p.starting || p.grabbing {
 			common.Muted(c, "正在读取…")
+		}
+		save := ui.Button(c.Key("camera-save"), "保存帧").Disabled(p.lastFrame == nil || p.frameBusy)
+		save.OnClick(p.saveFrame)
+		copyFrame := ui.Button(c.Key("camera-copy"), "复制帧").Disabled(p.lastFrame == nil || p.frameBusy)
+		copyFrame.OnClick(p.copyFrame)
+		if p.rec == nil {
+			record := ui.Button(c.Key("camera-record"), "开始录制").
+				Disabled(p.lastFrame == nil || p.recStopping)
+			record.OnClick(p.startRecording)
+		} else {
+			stop := ui.PrimaryButton(c.Key("camera-record-stop"), "停止并保存").Disabled(p.recStopping)
+			stop.OnClick(func() { p.stopRecording(false) })
 		}
 		ui.PrimaryButton(c.Key("camera-grab"), "立即抓帧").Disabled(p.grabbing || p.starting).
 			OnClick(p.grabOnce)
@@ -462,6 +825,32 @@ func (p *Page) previewStats(c *ui.Context) {
 			common.KV(c, "最近帧", common.FormatClock(p.frameAt))
 		})
 	})
+	if p.rec != nil {
+		ui.Row(c).Gap(10).Padding(10, 12).Radius(8).AlignItems(ui.Center).
+			Background(t.Background).Border(1, t.Border).Children(func() {
+			common.Dot(c, t.Danger)
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, fmt.Sprintf("录制中 %s · %d 帧", formatElapsed(p.rec.Elapsed()), p.rec.Frames())).
+					FontSize(12).Bold()
+				ui.Text(c, fmt.Sprintf("%s · %s · 上限 %s",
+					p.rec.Format(), p.rec.Path(), formatElapsed(p.recLimit))).
+					FontSize(11).TextColor(t.TextMuted)
+			})
+			if p.recStopping {
+				common.StatusPill(c, "正在保存", t.Warning)
+			}
+		})
+	}
+	if p.frameErr != "" {
+		noticeLine(c, p.frameErr, false)
+	} else if p.frameNote != "" {
+		noticeLine(c, p.frameNote, true)
+	}
+	if p.recErr != "" {
+		noticeLine(c, p.recErr, false)
+	} else if p.recNote != "" {
+		noticeLine(c, p.recNote, true)
+	}
 	if p.camErr != "" {
 		ui.Row(c).Gap(10).Padding(10, 12).Radius(8).AlignItems(ui.Center).
 			Background(t.Background).Border(1, t.Border).Children(func() {
@@ -538,6 +927,21 @@ func (p *Page) frameTimeLine() string {
 		return "—"
 	}
 	return fmt.Sprintf("%d ms", p.frameTime.Milliseconds())
+}
+
+func noticeLine(c *ui.Context, text string, ok bool) {
+	t := c.Theme()
+	tone := t.Danger
+	icon := common.IconAlert
+	if ok {
+		tone = t.Success
+		icon = common.IconCheck
+	}
+	ui.Row(c).Gap(10).Padding(10, 12).Radius(8).AlignItems(ui.Center).
+		Background(t.Background).Border(1, t.Border).Children(func() {
+		ui.Icon(c, icon).FontSize(15).TextColor(tone)
+		ui.Text(c, text).FontSize(12).TextColor(tone).Grow(1)
+	})
 }
 
 func devicePresent(instance string) bool {
