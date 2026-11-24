@@ -2,6 +2,7 @@ package gallery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"c-thermal-studio/internal/app"
 	gal "c-thermal-studio/internal/gallery"
+	"c-thermal-studio/internal/thermal"
 	"c-thermal-studio/internal/ui/common"
 )
 
@@ -53,6 +55,13 @@ type Page struct {
 	thumbs    map[string]*ui.Bitmap
 	thumbErrs map[string]string
 
+	thermals    map[string]*gal.PhotoThermal
+	thermalErrs map[string]error
+	viewThermal *gal.PhotoThermal
+	hoverX      int
+	hoverY      int
+	hoverOK     bool
+
 	zoom int
 
 	sideMode int
@@ -91,6 +100,8 @@ func New(a *app.App) *Page {
 		zoom:           1,
 		thumbs:         map[string]*ui.Bitmap{},
 		thumbErrs:      map[string]string{},
+		thermals:       map[string]*gal.PhotoThermal{},
+		thermalErrs:    map[string]error{},
 		batchZoom:      1,
 		batchOutDir:    exportDir(),
 		batchOverwrite: false,
@@ -218,6 +229,10 @@ func (p *Page) pruneSelection() {
 func (p *Page) clearThumbs() {
 	clear(p.thumbs)
 	clear(p.thumbErrs)
+	clear(p.thermals)
+	clear(p.thermalErrs)
+	p.viewThermal = nil
+	p.hoverOK = false
 }
 
 func (p *Page) selected() (gal.Item, bool) {
@@ -296,6 +311,22 @@ func (p *Page) thumb(item gal.Item) (*ui.Bitmap, string) {
 	bmp := ui.NewBitmap(img).Pixelated()
 	p.thumbs[item.Path] = bmp
 	return bmp, ""
+}
+
+func (p *Page) thermal(item gal.Item) (*gal.PhotoThermal, error) {
+	if photo, ok := p.thermals[item.Path]; ok {
+		return photo, nil
+	}
+	if err, ok := p.thermalErrs[item.Path]; ok {
+		return nil, err
+	}
+	photo, err := gal.LoadThermalPhoto(item.Path)
+	if err != nil {
+		p.thermalErrs[item.Path] = err
+		return nil, err
+	}
+	p.thermals[item.Path] = photo
+	return photo, nil
 }
 
 func (p *Page) toolbar(c *ui.Context) {
@@ -446,30 +477,38 @@ func (p *Page) gridView(c *ui.Context) {
 
 func (p *Page) detail(c *ui.Context) {
 	t := c.Theme()
-	common.Card(c).Children(func() {
-		common.SectionTitle(c, "热图详情", "点击左侧缩略图查看，滚轮缩放，拖动平移")
-
-		item, ok := p.selected()
-		if !ok {
+	item, ok := p.selected()
+	if !ok {
+		p.viewThermal = nil
+		p.hoverOK = false
+		common.Card(c).Children(func() {
+			common.SectionTitle(c, "热图详情", "点击左侧缩略图查看，滚轮缩放，拖动平移")
 			ui.Column(c).Height(200).Center().Gap(8).Radius(8).
 				Background(ui.Hex("#0a0a0d")).Children(func() {
 				ui.Icon(c, common.IconImage).FontSize(26).TextColor(t.TextMuted)
 				ui.Text(c, "尚未选择热图").FontSize(12).TextColor(t.TextMuted)
 			})
-			return
-		}
-		if p.viewPath != item.Path {
-			p.resetView(item.Path)
-		}
+		})
+		return
+	}
+	if p.viewPath != item.Path {
+		p.resetView(item.Path)
+		p.hoverOK = false
+	}
+	photo, photoErr := p.thermal(item)
+	p.viewThermal = photo
+
+	common.Card(c).Children(func() {
+		common.SectionTitle(c, "热图详情", "点击左侧缩略图查看，滚轮缩放，拖动平移")
 
 		bmp, decodeErr := p.thumb(item)
-		cursor := ui.CursorGrab
+		cursor := ui.CursorCrosshair
 		if p.viewDrag {
 			cursor = ui.CursorGrabbing
 		}
 		preview := ui.Box(c).FillWidth().AspectRatio(4.0/3.0).Radius(8).
 			Background(ui.Hex("#0a0a0d")).Border(1, t.Border).Clip().
-			Cursor(cursor).Tooltip("滚轮缩放 1×–16×，拖动平移，双击复位")
+			Cursor(cursor).Tooltip("滚轮缩放 1×–16×，拖动平移，双击复位，悬停读取像素温度")
 		preview.HandleInput(func(ev ui.InputEvent) bool {
 			return p.zoomInput(ev)
 		})
@@ -488,16 +527,34 @@ func (p *Page) detail(c *ui.Context) {
 			})
 		}
 
+		if x, y, over := preview.PointerPosition(); over {
+			if col, row, hit := p.pixelAt(x, y); hit {
+				p.hoverX, p.hoverY, p.hoverOK = col, row, true
+			} else {
+				p.hoverOK = false
+			}
+		} else {
+			p.hoverOK = false
+		}
+
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, fmt.Sprintf("查看 %s", viewZoomLabel(p.viewZoom))).FontSize(12).Bold()
 			ui.Spacer(c)
-			common.Muted(c, "滚轮缩放 · 拖动平移")
+			if photo != nil {
+				ui.Text(c, p.pixelText(photo)).FontSize(11).TextColor(t.Accent).SingleLine()
+			} else {
+				common.Muted(c, "滚轮缩放 · 拖动平移")
+			}
 		})
 
 		common.KV(c, "文件名", item.Name)
 		common.KV(c, "文件大小", common.FormatBytes(item.Size))
 		common.KV(c, "修改时间", common.FormatDateTime(item.ModTime))
 		common.KV(c, "原始分辨率", "32 × 24")
+
+		ui.Divider(c)
+		common.SectionTitle(c, "像素温度", "温度矩阵随照片保存在 BMP 尾部，悬停预览图读取单点")
+		p.thermalInfo(c, photo, photoErr)
 
 		ui.Divider(c)
 
@@ -538,6 +595,118 @@ func (p *Page) detail(c *ui.Context) {
 			}
 		}
 	})
+}
+
+func (p *Page) thermalInfo(c *ui.Context, photo *gal.PhotoThermal, loadErr error) {
+	t := c.Theme()
+	if loadErr != nil {
+		color := t.TextMuted
+		title := "该照片未附带温度数据"
+		desc := "可能由旧固件保存，或拍照时热成像快照无效。"
+		if !errors.Is(loadErr, gal.ErrNoThermalTail) {
+			color = t.Warning
+			title = "温度数据解析失败"
+			desc = loadErr.Error()
+		}
+		ui.Row(c).Gap(8).Padding(8, 10).Radius(7).AlignItems(ui.Center).
+			Background(t.Background).Border(1, t.Border).Children(func() {
+			ui.Icon(c, common.IconAlert).FontSize(14).TextColor(color)
+			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, title).FontSize(11).Bold().TextColor(color).SingleLine()
+				ui.Text(c, desc).FontSize(10).TextColor(t.TextMuted).MaxLines(2).Tooltip(desc)
+			})
+		})
+		return
+	}
+	if photo == nil {
+		return
+	}
+
+	common.KV(c, "光标像素", p.pixelText(photo))
+	common.KV(c, "最高温度", fmt.Sprintf("%s · 列 %d 行 %d",
+		photoTempText(photo.Max), photo.MaxX, photo.MaxY))
+	common.KV(c, "最低温度", fmt.Sprintf("%s · 列 %d 行 %d",
+		photoTempText(photo.Min), photo.MinX, photo.MinY))
+	common.KV(c, "平均温度", photoTempText(photo.Mean))
+	common.KV(c, "中心温度", photoTempText(photo.Center))
+	common.KV(c, "环境温度", fmt.Sprintf("TaRaw %s · TaUsed %s",
+		photoTempText(photo.TaRaw), photoTempText(photo.TaUsed)))
+	common.KV(c, "色阶范围", fmt.Sprintf("%s ~ %s",
+		photoTempText(photo.ScaleMin), photoTempText(photo.ScaleMax)))
+	common.KV(c, "帧序号", fmt.Sprintf("#%d", photo.Seq))
+	common.KV(c, "发射率", fmt.Sprintf("%.3f", photo.Emissivity))
+	common.KV(c, "调色板", thermal.Palette(photo.Palette).String())
+	common.KV(c, "数据状态", thermalStateText(photo))
+	if photo.Valid < photo.Total {
+		common.KV(c, "有效像素", fmt.Sprintf("%d / %d", photo.Valid, photo.Total))
+	}
+	common.Muted(c, "预览图白框为光标像素，红/蓝点分别为最高/最低温度位置。")
+}
+
+func (p *Page) pixelText(photo *gal.PhotoThermal) string {
+	if photo == nil {
+		return "—"
+	}
+	if !p.hoverOK {
+		return "悬停预览图读取像素温度"
+	}
+	temp, ok := photo.At(p.hoverX, p.hoverY)
+	if !ok {
+		return fmt.Sprintf("列 %d · 行 %d · —", p.hoverX, p.hoverY)
+	}
+	return fmt.Sprintf("列 %d · 行 %d · %s", p.hoverX, p.hoverY, photoTempText(temp))
+}
+
+func (p *Page) pixelAt(x, y float32) (int, int, bool) {
+	if p.viewZoom <= 0 || p.viewSrcW <= 0 || p.viewSrcH <= 0 || p.viewW <= 0 || p.viewH <= 0 {
+		return 0, 0, false
+	}
+	dw := float32(p.viewSrcW) * p.viewZoom
+	dh := float32(p.viewSrcH) * p.viewZoom
+	ox, oy := p.originX(dw), p.originY(dh)
+	if x < ox || y < oy || x >= ox+dw || y >= oy+dh {
+		return 0, 0, false
+	}
+	col := int((x - ox) / p.viewZoom)
+	row := int((y - oy) / p.viewZoom)
+	if col < 0 || col >= p.viewSrcW || row < 0 || row >= p.viewSrcH {
+		return 0, 0, false
+	}
+	return col, row, true
+}
+
+func photoTempText(v float32) string {
+	if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		return "—"
+	}
+	return fmt.Sprintf("%.2f °C", v)
+}
+
+func thermalStateText(photo *gal.PhotoThermal) string {
+	var parts []string
+	if photo.XFlipped {
+		parts = append(parts, "方向已校正")
+	}
+	if photo.Stale {
+		parts = append(parts, "快照过期")
+	}
+	if photo.FrameSkew {
+		parts = append(parts, "半帧错位")
+	}
+	if len(parts) == 0 {
+		return "原始数据"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func paintTag(pr *ui.Painter, bounds ui.Rect, x, y float32, text string, bg, fg ui.Color) {
+	const size = float32(11)
+	w := float32(len([]rune(text)))*size*0.75 + 10
+	h := float32(19)
+	x = clampFloat(x, bounds.X+2, bounds.X+bounds.W-w-2)
+	y = clampFloat(y, bounds.Y+2, bounds.Y+bounds.H-h-2)
+	pr.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, bg, 4)
+	pr.Text(x+5, y+3, text, size, fg)
 }
 
 func (p *Page) batchCard(c *ui.Context) {
@@ -757,6 +926,8 @@ func (p *Page) deleteItem(item gal.Item) {
 				p.chosen = -1
 				delete(p.thumbs, path)
 				delete(p.thumbErrs, path)
+				delete(p.thermals, path)
+				delete(p.thermalErrs, path)
 				p.pruneSelection()
 				p.app.Notify(app.NoticeSuccess, "已删除热图: "+item.Name)
 			}
@@ -776,9 +947,13 @@ func (p *Page) dropItem(path string) {
 	p.chosen = -1
 	delete(p.thumbs, path)
 	delete(p.thumbErrs, path)
+	delete(p.thermals, path)
+	delete(p.thermalErrs, path)
 	p.selection.Remove(path)
 	if p.viewPath == path {
 		p.resetView("")
+		p.viewThermal = nil
+		p.hoverOK = false
 	}
 }
 
@@ -1106,12 +1281,60 @@ func (p *Page) drawZoom(pr *ui.Painter, r ui.Rect, bmp *ui.Bitmap) {
 
 	ox := p.originX(dw)
 	oy := p.originY(dh)
+	imgRect := ui.Rect{X: r.X + ox, Y: r.Y + oy, W: dw, H: dh}
 	pr.Clip(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: r.H}, 8, func() {
 		pr.ImageRegion(bmp,
 			ui.Rect{W: float32(srcW), H: float32(srcH)},
-			ui.Rect{X: r.X + ox, Y: r.Y + oy, W: dw, H: dh},
+			imgRect,
 			ui.ImageOptions{})
+		p.drawThermalOverlay(pr, r, imgRect, srcW, srcH)
 	})
+}
+
+func (p *Page) drawThermalOverlay(pr *ui.Painter, view, imgRect ui.Rect, srcW, srcH int) {
+	if p.viewThermal == nil {
+		return
+	}
+	if p.viewThermal.Valid > 0 {
+		p.drawTempMarker(pr, imgRect, p.viewThermal.MaxX, p.viewThermal.MaxY, ui.Hex("#ef4444"))
+		p.drawTempMarker(pr, imgRect, p.viewThermal.MinX, p.viewThermal.MinY, ui.Hex("#3b82f6"))
+	}
+	if !p.hoverOK || p.hoverX < 0 || p.hoverY < 0 || p.hoverX >= srcW || p.hoverY >= srcH {
+		return
+	}
+
+	cell := ui.Rect{
+		X: imgRect.X + float32(p.hoverX)*p.viewZoom,
+		Y: imgRect.Y + float32(p.hoverY)*p.viewZoom,
+		W: p.viewZoom,
+		H: p.viewZoom,
+	}
+	cx, cy := cell.X+cell.W/2, cell.Y+cell.H/2
+	pr.Fill(ui.Rect{X: imgRect.X, Y: cy - 0.5, W: imgRect.W, H: 1}, ui.RGBA(255, 255, 255, 0.30), 0)
+	pr.Fill(ui.Rect{X: cx - 0.5, Y: imgRect.Y, W: 1, H: imgRect.H}, ui.RGBA(255, 255, 255, 0.30), 0)
+	pr.Stroke(cell, ui.Hex("#ffffff"), 0, 1.5)
+
+	temp, ok := p.viewThermal.At(p.hoverX, p.hoverY)
+	label := fmt.Sprintf("列 %d · 行 %d · %s", p.hoverX, p.hoverY, photoTempText(temp))
+	if !ok {
+		label = fmt.Sprintf("列 %d · 行 %d · —", p.hoverX, p.hoverY)
+	}
+	tagBounds := ui.Rect{
+		X: maxFloat(imgRect.X, view.X),
+		Y: maxFloat(imgRect.Y, view.Y),
+		W: minFloat(imgRect.X+imgRect.W, view.X+view.W) - maxFloat(imgRect.X, view.X),
+		H: minFloat(imgRect.Y+imgRect.H, view.Y+view.H) - maxFloat(imgRect.Y, view.Y),
+	}
+	if tagBounds.W > 0 && tagBounds.H > 0 {
+		paintTag(pr, tagBounds, cx+8, cy+8, label, ui.RGBA(12, 12, 16, 0.92), ui.Hex("#ffffff"))
+	}
+}
+
+func (p *Page) drawTempMarker(pr *ui.Painter, imgRect ui.Rect, x, y int, color ui.Color) {
+	cx := imgRect.X + (float32(x)+0.5)*p.viewZoom
+	cy := imgRect.Y + (float32(y)+0.5)*p.viewZoom
+	pr.Fill(ui.Rect{X: cx - 3, Y: cy - 3, W: 6, H: 6}, color, 3)
+	pr.Stroke(ui.Rect{X: cx - 4, Y: cy - 4, W: 8, H: 8}, ui.RGBA(0, 0, 0, 0.6), 0, 1)
 }
 
 func (p *Page) openFolder() {
@@ -1171,6 +1394,13 @@ func clampFloat(v, lo, hi float32) float32 {
 
 func minFloat(a, b float32) float32 {
 	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxFloat(a, b float32) float32 {
+	if a > b {
 		return a
 	}
 	return b
