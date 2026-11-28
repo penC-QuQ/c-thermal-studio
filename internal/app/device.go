@@ -28,7 +28,7 @@ func (s ConnState) String() string {
 	case StateConnecting:
 		return "连接中"
 	case StateOnline:
-		return "App 在线"
+		return "已连接"
 	case StateBootloader:
 		return "Bootloader"
 	default:

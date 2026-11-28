@@ -249,7 +249,7 @@ func headline(st app.ConnState) string {
 func subline(st app.Status) string {
 	switch st.State {
 	case app.StateOnline:
-		return "C-thermal App 在线，可抓屏、遥控与修改参数"
+		return "C-thermal 已连接，可抓屏、遥控与修改参数"
 	case app.StateBootloader:
 		return "已挂载 C-THERMAL 升级盘，可直接刷入 UF2 固件"
 	case app.StateConnecting:

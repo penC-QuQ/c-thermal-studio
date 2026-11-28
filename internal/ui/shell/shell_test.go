@@ -223,7 +223,7 @@ func TestShouldNotifyDevice(t *testing.T) {
 }
 
 func TestDeviceMessage(t *testing.T) {
-	if got := deviceMessage(app.Status{State: app.StateOnline, Version: "1.2.3"}); got != "设备已连接（App 在线 v1.2.3）" {
+	if got := deviceMessage(app.Status{State: app.StateOnline, Version: "1.2.3"}); got != "设备已连接，固件 v1.2.3" {
 		t.Fatalf("在线通知文案为 %q", got)
 	}
 	if got := deviceMessage(app.Status{State: app.StateDisconnected}); got != "设备已断开，请检查 USB 连接" {

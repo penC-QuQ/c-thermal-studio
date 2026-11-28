@@ -220,7 +220,8 @@ func (s *Shell) header(c *ui.Context) {
 			common.Dot(c, stateColor(c, st.State))
 			ui.Text(c, st.State.String()).FontSize(12)
 			if st.State == app.StateOnline && st.Version != "" {
-				ui.Text(c, "v"+st.Version).FontSize(11).TextColor(t.TextMuted)
+				ui.Text(c, "·").FontSize(11).TextColor(t.TextMuted)
+				ui.Text(c, "固件 v"+st.Version).FontSize(11).TextColor(t.TextMuted)
 			}
 		})
 		if pill.Clicked() {
@@ -479,9 +480,9 @@ func deviceMessage(st app.Status) string {
 	switch st.State {
 	case app.StateOnline:
 		if st.Version != "" {
-			return "设备已连接（App 在线 v" + st.Version + "）"
+			return "设备已连接，固件 v" + st.Version
 		}
-		return "设备已连接（App 在线）"
+		return "设备已连接，可以抓屏与修改参数"
 	case app.StateBootloader:
 		return "设备已进入 UF2 Bootloader，可以开始固件升级"
 	case app.StateDisconnected:
