@@ -23,7 +23,6 @@
 ## 目录结构速览
 
 - `AGENTS.md`：本协作与工程规范
-- `ROADMAP.md`：目标定位、技术路线与分阶段计划
 - `mygo.json`：MyGo 应用描述（名称、标识、版本、打包输出）
 - `go.mod`、`go.sum`：Go 模块定义（标准库 + `golang.org/x/sys` + MyGo 及其传递依赖）
 - `main.go`：应用入口、窗口创建、菜单与退出清理
