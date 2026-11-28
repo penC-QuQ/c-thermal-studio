@@ -22,7 +22,7 @@ const (
 	PageSettings  = "settings"
 )
 
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 func DisplayVersion() string {
 	if v := mygo.App.Version(); v != "" {
@@ -91,6 +91,9 @@ type App struct {
 	thermalMu  sync.Mutex
 	thermal    *protocol.ThermalFrame
 	thermalSeq uint64
+
+	photoMu    sync.Mutex
+	galleryRev uint64
 }
 
 func New() *App {
@@ -146,6 +149,19 @@ func (a *App) CurrentNotice() (Notice, uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.notice, a.noticeSeq
+}
+
+func (a *App) GalleryRevision() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.galleryRev
+}
+
+func (a *App) bumpGallery() {
+	a.mu.Lock()
+	a.galleryRev++
+	a.mu.Unlock()
+	a.invalidate()
 }
 
 func (a *App) invalidate() {

@@ -154,9 +154,20 @@ func (p *Page) overlayCard(c *ui.Context, editing bool) {
 
 func (p *Page) imagingCard(c *ui.Context, editing bool) {
 	common.Card(c).Children(func() {
-		common.SectionTitle(c, "成像", "伪彩、刷新率与设备界面语言")
+		common.SectionTitle(c, "成像", "伪彩、刷新率、插值与设备界面语言")
 		selectRow(c, "伪彩方案", "铁红、彩虹、白热与黑热", &p.style, styleLabels, editing)
 		selectRow(c, "刷新率", "热成像数据的刷新频率", &p.fps, fpsLabels, editing)
+		if p.scaleSupported {
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Gap(2).Grow(1).Children(func() {
+					ui.Text(c, "插值方式").FontSize(13)
+					common.Muted(c, "最近邻更快，双线性更平滑")
+				})
+				ui.Segmented(c, &p.scale, scaleLabels...).Label("插值方式").Disabled(!editing)
+			})
+		} else {
+			common.Muted(c, "当前固件未提供插值方式设置（需固件 1.1.5 及以上）。")
+		}
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
 				ui.Text(c, "语言").FontSize(13)

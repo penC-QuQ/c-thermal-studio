@@ -11,38 +11,41 @@ import (
 )
 
 type Settings struct {
-	ShowMax       bool
-	ShowMin       bool
-	ShowCenter    bool
-	ShowHistogram bool
-	Style         GradientStyle
-	FPS           FPSLevel
-	Year          int
-	Month         int
-	Day           int
-	Hour          int
-	Minute        int
-	Second        int
-	Backlight     uint16
-	Emissivity    float32
-	Language      Language
+	ShowMax           bool
+	ShowMin           bool
+	ShowCenter        bool
+	ShowHistogram     bool
+	Style             GradientStyle
+	FPS               FPSLevel
+	Year              int
+	Month             int
+	Day               int
+	Hour              int
+	Minute            int
+	Second            int
+	Backlight         uint16
+	Emissivity        float32
+	Language          Language
+	ScaleAlgorithm    ScaleAlgorithm
+	HasScaleAlgorithm bool
 }
 
 type SettingsPatch struct {
-	ShowMax       *bool
-	ShowMin       *bool
-	ShowCenter    *bool
-	ShowHistogram *bool
-	Style         *GradientStyle
-	FPS           *FPSLevel
-	FPSHz         *float64
-	SyncTime      *bool
-	Date          *string
-	Time          *string
-	Backlight     *uint16
-	Emissivity    *float32
-	Reset         *bool
-	Language      *Language
+	ShowMax        *bool
+	ShowMin        *bool
+	ShowCenter     *bool
+	ShowHistogram  *bool
+	Style          *GradientStyle
+	FPS            *FPSLevel
+	FPSHz          *float64
+	SyncTime       *bool
+	Date           *string
+	Time           *string
+	Backlight      *uint16
+	Emissivity     *float32
+	Reset          *bool
+	Language       *Language
+	ScaleAlgorithm *ScaleAlgorithm
 }
 
 type settingOp struct {
@@ -50,7 +53,7 @@ type settingOp struct {
 	value uint32
 }
 
-// GetSettings 读取设备全部参数，兼容 40 与 44 字节应答。
+// GetSettings 读取设备全部参数，兼容 40、44 与 48 字节应答。
 func (c *Client) GetSettings() (Settings, error) {
 	resp, err := c.request(CmdSettingsGet, nil, 40)
 	if err != nil {
@@ -62,7 +65,7 @@ func (c *Client) GetSettings() (Settings, error) {
 		language = Language(binary.LittleEndian.Uint32(resp[40:44]))
 	}
 
-	return Settings{
+	out := Settings{
 		ShowMax:       binary.LittleEndian.Uint32(resp[4:8]) != 0,
 		ShowMin:       binary.LittleEndian.Uint32(resp[8:12]) != 0,
 		ShowCenter:    binary.LittleEndian.Uint32(resp[12:16]) != 0,
@@ -78,7 +81,12 @@ func (c *Client) GetSettings() (Settings, error) {
 		Backlight:     binary.LittleEndian.Uint16(resp[34:36]),
 		Emissivity:    math.Float32frombits(binary.LittleEndian.Uint32(resp[36:40])),
 		Language:      language,
-	}, nil
+	}
+	if len(resp) >= 48 {
+		out.ScaleAlgorithm = ScaleAlgorithm(binary.LittleEndian.Uint32(resp[44:48]))
+		out.HasScaleAlgorithm = true
+	}
+	return out, nil
 }
 
 // SetSetting 设置单个底层参数。
@@ -186,6 +194,13 @@ func (p SettingsPatch) operations(now time.Time) ([]settingOp, error) {
 			return nil, fmt.Errorf("语言参数必须是 0(en) 或 1(zh): %d", *p.Language)
 		}
 		ops = append(ops, settingOp{id: ParamLanguage, value: uint32(*p.Language)})
+	}
+
+	if p.ScaleAlgorithm != nil {
+		if *p.ScaleAlgorithm > ScaleBilinearFast {
+			return nil, fmt.Errorf("插值方式必须是 0(nearest) 或 1(bilinear): %d", *p.ScaleAlgorithm)
+		}
+		ops = append(ops, settingOp{id: ParamScaleAlgorithm, value: uint32(*p.ScaleAlgorithm)})
 	}
 
 	return ops, nil

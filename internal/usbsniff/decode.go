@@ -31,6 +31,7 @@ var (
 		0x04: "SETTINGS_SET",
 		0x05: "SCREEN_CHUNK",
 		0x06: "REBOOT_BOOTLOADER",
+		0x07: "THERMAL_READ",
 	}
 	ParamNames = map[byte]string{
 		0:  "show_max",
@@ -45,6 +46,7 @@ var (
 		9:  "emissivity",
 		10: "reset",
 		11: "language",
+		12: "scale_algorithm",
 	}
 	KeyNames = map[byte]string{
 		1: "left",
@@ -151,18 +153,33 @@ type RTC struct {
 }
 
 type Settings struct {
-	ShowMax       uint32  `json:"show_max"`
-	ShowMin       uint32  `json:"show_min"`
-	ShowCenter    uint32  `json:"show_center"`
-	ShowHistogram uint32  `json:"show_histogram"`
-	Style         uint32  `json:"style"`
-	StyleName     string  `json:"style_name"`
-	FPSIndex      uint32  `json:"fps_index"`
-	RTC           RTC     `json:"rtc"`
-	Backlight     uint16  `json:"backlight"`
-	Emissivity    float64 `json:"emissivity"`
-	Language      *uint32 `json:"language,omitempty"`
-	LanguageName  string  `json:"language_name,omitempty"`
+	ShowMax        uint32  `json:"show_max"`
+	ShowMin        uint32  `json:"show_min"`
+	ShowCenter     uint32  `json:"show_center"`
+	ShowHistogram  uint32  `json:"show_histogram"`
+	Style          uint32  `json:"style"`
+	StyleName      string  `json:"style_name"`
+	FPSIndex       uint32  `json:"fps_index"`
+	RTC            RTC     `json:"rtc"`
+	Backlight      uint16  `json:"backlight"`
+	Emissivity     float64 `json:"emissivity"`
+	Language       *uint32 `json:"language,omitempty"`
+	LanguageName   string  `json:"language_name,omitempty"`
+	ScaleAlgorithm *uint32 `json:"scale_algorithm,omitempty"`
+	ScaleName      string  `json:"scale_name,omitempty"`
+}
+
+type Thermal struct {
+	Rows   uint16 `json:"rows"`
+	Cols   uint16 `json:"cols"`
+	Format uint8  `json:"format"`
+	Flags  uint8  `json:"flags"`
+	Seq    uint32 `json:"seq"`
+	TaRaw  int16  `json:"ta_raw"`
+	TaUsed int16  `json:"ta_used"`
+	Min    int16  `json:"min"`
+	Max    int16  `json:"max"`
+	Center int16  `json:"center"`
 }
 
 type ResponseInfo struct {
@@ -174,7 +191,9 @@ type ResponseInfo struct {
 	Height      *uint16   `json:"height,omitempty"`
 	PixelFormat *uint8    `json:"pixel_format,omitempty"`
 	Version     string    `json:"version,omitempty"`
+	Caps        *uint8    `json:"caps,omitempty"`
 	Settings    *Settings `json:"settings,omitempty"`
+	Thermal     *Thermal  `json:"thermal,omitempty"`
 	Length      *uint32   `json:"length,omitempty"`
 }
 
@@ -325,7 +344,29 @@ func DecodeResponse(data []byte) ResponseInfo {
 			info.Width = u16ptr(width)
 			info.Height = u16ptr(height)
 			info.PixelFormat = u8ptr(format)
-			info.Version = fmt.Sprintf("%d.%d", data[9], data[10])
+			if len(data) >= 12 {
+				info.Caps = u8ptr(data[11])
+			}
+			if len(data) >= 13 {
+				info.Version = fmt.Sprintf("%d.%d.%d", data[9], data[10], data[12])
+			} else {
+				info.Version = fmt.Sprintf("%d.%d", data[9], data[10])
+			}
+		}
+	case 0x07:
+		if len(data) >= 28 {
+			info.Thermal = &Thermal{
+				Rows:   u16(data, 4),
+				Cols:   u16(data, 6),
+				Format: data[8],
+				Flags:  data[9],
+				Seq:    u32(data, 12),
+				TaRaw:  int16(u16(data, 16)),
+				TaUsed: int16(u16(data, 18)),
+				Min:    int16(u16(data, 20)),
+				Max:    int16(u16(data, 22)),
+				Center: int16(u16(data, 24)),
+			}
 		}
 	case 0x03:
 		if len(data) >= 40 {
@@ -353,6 +394,11 @@ func DecodeResponse(data []byte) ResponseInfo {
 				settings.Language = u32ptr(language)
 				settings.LanguageName = langName(language)
 			}
+			if len(data) >= 48 {
+				scale := u32(data, 44)
+				settings.ScaleAlgorithm = u32ptr(scale)
+				settings.ScaleName = scaleName(scale)
+			}
 			info.Settings = settings
 		}
 	case 0x05:
@@ -366,7 +412,7 @@ func DecodeResponse(data []byte) ResponseInfo {
 
 func SummarizeRequest(info RequestInfo) string {
 	switch info.Name {
-	case "PING", "SETTINGS_GET", "REBOOT_BOOTLOADER":
+	case "PING", "SETTINGS_GET", "REBOOT_BOOTLOADER", "THERMAL_READ":
 		return info.Name
 	case "KEY_SIM":
 		key := info.KeyName
@@ -410,17 +456,31 @@ func SummarizeResponse(info ResponseInfo) string {
 	switch info.Name {
 	case "PING":
 		if info.Width != nil && info.Height != nil && info.PixelFormat != nil {
-			return fmt.Sprintf("status=%s %dx%d fmt=%d v%s", status, *info.Width, *info.Height, *info.PixelFormat, info.Version)
+			summary := fmt.Sprintf("status=%s %dx%d fmt=%d v%s", status, *info.Width, *info.Height, *info.PixelFormat, info.Version)
+			if info.Caps != nil {
+				summary += fmt.Sprintf(" caps=0x%02X", *info.Caps)
+			}
+			return summary
+		}
+	case "THERMAL_READ":
+		if t := info.Thermal; t != nil {
+			return fmt.Sprintf("status=%s %dx%d fmt=%d flags=0x%02X seq=%d ta=%.2f center=%.2f",
+				status, t.Cols, t.Rows, t.Format, t.Flags, t.Seq,
+				float64(t.TaRaw)/100, float64(t.Center)/100)
 		}
 	case "SETTINGS_GET":
 		if info.Settings != nil {
 			s := info.Settings
 			rtc := s.RTC
-			return fmt.Sprintf(
-				"status=%s fps_idx=%d style=%s bl=%d lang=%s rtc=%d-%02d-%02d %02d:%02d:%02d%s",
+			summary := fmt.Sprintf(
+				"status=%s fps_idx=%d style=%s bl=%d lang=%s rtc=%d-%02d-%02d %02d:%02d:%02d",
 				status, s.FPSIndex, s.StyleName, s.Backlight, s.LanguageName,
-				rtc.Year, rtc.Month, rtc.Day, rtc.Hour, rtc.Minute, rtc.Second, flag,
+				rtc.Year, rtc.Month, rtc.Day, rtc.Hour, rtc.Minute, rtc.Second,
 			)
+			if s.ScaleAlgorithm != nil {
+				summary += " scale=" + s.ScaleName
+			}
+			return summary + flag
 		}
 	case "SCREEN_CHUNK":
 		if info.Length != nil {
@@ -779,6 +839,17 @@ func langName(lang uint32) string {
 		return name
 	}
 	return strconv.FormatUint(uint64(lang), 10)
+}
+
+func scaleName(scale uint32) string {
+	switch scale {
+	case 0:
+		return "nearest"
+	case 1:
+		return "bilinear"
+	default:
+		return strconv.FormatUint(uint64(scale), 10)
+	}
 }
 
 func statusText(status *uint8) string {

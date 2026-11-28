@@ -119,12 +119,11 @@ func convertRGB32(data []byte, width, height int) (*image.RGBA, error) {
 }
 
 func yuvToRGB(y, u, v int) (uint8, uint8, uint8) {
-	c := y - 16
 	d := u - 128
 	e := v - 128
-	r := (298*c + 409*e + 128) >> 8
-	g := (298*c - 100*d - 208*e + 128) >> 8
-	b := (298*c + 516*d + 128) >> 8
+	r := y + ((359*e + 128) >> 8)
+	g := y - ((88*d + 183*e + 128) >> 8)
+	b := y + ((454*d + 128) >> 8)
 	return clamp8(r), clamp8(g), clamp8(b)
 }
 

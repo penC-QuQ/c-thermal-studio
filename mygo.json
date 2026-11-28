@@ -1,7 +1,7 @@
 {
   "name": "C-thermal Studio",
   "identifier": "com.cthermal.studio",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "out": "build",
   "copyright": "© 2026 C-thermal",
   "windows": {

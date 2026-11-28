@@ -109,8 +109,8 @@ func TestParseThermalPhoto(t *testing.T) {
 	if math.Abs(float64(photo.Max-27.67)) > 1e-4 || photo.MaxX != 31 || photo.MaxY != 23 {
 		t.Fatalf("最高温度 = %v @(%d,%d)，期望 27.67 @(31,23)", photo.Max, photo.MaxX, photo.MaxY)
 	}
-	if math.Abs(float64(photo.Center-23.67)) > 1e-4 {
-		t.Fatalf("中心温度 = %v，期望 23.67", photo.Center)
+	if math.Abs(float64(photo.Center-23.68)) > 1e-4 {
+		t.Fatalf("中心温度 = %v，期望 23.68", photo.Center)
 	}
 	if photo.Mean < 23.8 || photo.Mean > 23.9 {
 		t.Fatalf("平均温度 = %v，期望约 23.835", photo.Mean)
@@ -122,14 +122,14 @@ func TestParseThermalPhotoNaN(t *testing.T) {
 	for i := range temps {
 		temps[i] = int16(3000 + i)
 	}
-	temps[367] = thermalNaNRaw
+	temps[368] = thermalNaNRaw
 	data := appendThermalTail(thermalBMP(t), temps, nil)
 
 	photo, err := ParseThermalPhoto(data)
 	if err != nil {
 		t.Fatalf("ParseThermalPhoto 失败: %v", err)
 	}
-	if _, ok := photo.At(15, 11); ok {
+	if _, ok := photo.At(16, 11); ok {
 		t.Fatal("0x8000 应解析为坏点")
 	}
 	if photo.Valid != len(temps)-1 {

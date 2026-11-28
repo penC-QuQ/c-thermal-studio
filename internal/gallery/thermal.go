@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
-	"os"
 )
 
 const (
@@ -134,7 +133,7 @@ func ParseThermalPhoto(data []byte) (*PhotoThermal, error) {
 
 // LoadThermalPhoto 读取并解析设备热图文件中的逐像素温度。
 func LoadThermalPhoto(path string) (*PhotoThermal, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileRetry(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取图片文件 %s 失败: %w", path, err)
 	}
@@ -172,7 +171,12 @@ func (t *PhotoThermal) computeStats() {
 		t.Mean = sum / float32(t.Valid)
 	}
 	if len(t.Temps) > 0 {
-		t.Center = t.Temps[((t.Height-1)/2)*t.Width+(t.Width-1)/2]
+		index := ((t.Height-1)/2)*t.Width + (t.Width-1)/2
+		// 固件 tcenter 取原始矩阵第 15 列，X 翻转后的 payload 需右移一列才能对上。
+		if t.XFlipped && index%t.Width+1 < t.Width {
+			index++
+		}
+		t.Center = t.Temps[index]
 	}
 }
 

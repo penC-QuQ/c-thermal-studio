@@ -80,7 +80,7 @@ func (p *Page) shortcuts(c *ui.Context) {
 		p.app.PressKey(protocol.KeyEnter)
 	}
 	if c.Shortcut(0, ui.KeyP) && !c.ShortcutRepeated() {
-		p.app.PressKey(protocol.KeyPower)
+		p.app.TakePhoto()
 	}
 }
 
@@ -148,7 +148,7 @@ func (p *Page) remote(c *ui.Context) {
 			})
 		})
 		keyButton(c, "remote-power", common.IconPower, "电源 / 拍照", false, online, func() {
-			p.app.PressKey(protocol.KeyPower)
+			p.app.TakePhoto()
 		})
 		ui.Column(c).Gap(4).Children(func() {
 			ui.Row(c).Gap(10).Wrap().Children(func() {

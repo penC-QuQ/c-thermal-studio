@@ -51,8 +51,12 @@ func TestLiveSDK(t *testing.T) {
 	if settings.Backlight > 1000 {
 		t.Fatalf("背光超出范围: %d", settings.Backlight)
 	}
-	t.Logf("Settings: 伪彩=%s, FPS=%.1f Hz, 发射率=%.3f, 背光=%d, 语言=%s",
-		settings.Style.String(), settings.FPS.Hz(), settings.Emissivity, settings.Backlight, settings.Language.String())
+	if settings.HasScaleAlgorithm && settings.ScaleAlgorithm > protocol.ScaleBilinearFast {
+		t.Fatalf("插值方式超出范围: %d", settings.ScaleAlgorithm)
+	}
+	t.Logf("Settings: 伪彩=%s, FPS=%.1f Hz, 发射率=%.3f, 背光=%d, 语言=%s, 插值=%s（支持=%v）",
+		settings.Style.String(), settings.FPS.Hz(), settings.Emissivity, settings.Backlight,
+		settings.Language.String(), settings.ScaleAlgorithm.String(), settings.HasScaleAlgorithm)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

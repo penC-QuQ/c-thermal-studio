@@ -3,6 +3,7 @@ package gallery
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -46,6 +47,24 @@ func (l *Library) Root() string {
 
 // List 列出根目录下的 BMP 图片，按修改时间从新到旧排序。
 func (l *Library) List() ([]Item, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		items, err := l.listOnce()
+		if err == nil {
+			return items, nil
+		}
+		lastErr = err
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (l *Library) listOnce() ([]Item, error) {
 	entries, err := os.ReadDir(l.root)
 	if err != nil {
 		return nil, fmt.Errorf("读取相册目录 %s 失败: %w", l.root, err)
@@ -132,6 +151,24 @@ func isDeviceImage(name string) bool {
 		return false
 	}
 	return len(name) >= 4 && strings.EqualFold(name[:4], "IMG_")
+}
+
+func readFileRetry(path string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 // DecodeBMP 解码 BI_RGB 的 24/32 位 BMP，支持正负高度与行对齐填充。
@@ -223,7 +260,7 @@ func DecodeBMP(data []byte) (*image.RGBA, error) {
 
 // LoadImage 读取并解码 BMP 图片。
 func LoadImage(path string) (*image.RGBA, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileRetry(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取图片文件 %s 失败: %w", path, err)
 	}

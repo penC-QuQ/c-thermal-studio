@@ -42,6 +42,8 @@ type Page struct {
 	app *app.App
 
 	inited  bool
+	stale   bool
+	revSeen uint64
 	root    string
 	roots   []string
 	choice  string
@@ -109,12 +111,26 @@ func New(a *app.App) *Page {
 }
 
 func (p *Page) View(c *ui.Context) {
+	rev := p.app.GalleryRevision()
 	if !p.inited {
 		p.inited = true
+		p.revSeen = rev
 		p.detect()
+	} else if !p.busy {
+		switch {
+		case p.stale:
+			p.stale = false
+			p.revSeen = rev
+			p.refresh()
+		case rev != p.revSeen:
+			p.revSeen = rev
+			p.refresh()
+		}
 	}
 
-	ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12).Children(func() {
+	root := ui.Column(c).Fill().MinHeight(0).Padding(20).Gap(12)
+	root.OnUnmount(func() { p.stale = true })
+	root.Children(func() {
 		ui.Row(c).Grow(1).MinHeight(0).Gap(16).AlignItems(ui.Stretch).Children(func() {
 			ui.Column(c).Grow(1).MinHeight(0).Gap(10).Children(func() {
 				p.toolbar(c)

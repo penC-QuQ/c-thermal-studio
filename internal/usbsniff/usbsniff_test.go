@@ -184,6 +184,46 @@ func TestDecodeResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("ping_patch", func(t *testing.T) {
+		info := DecodeResponse([]byte{0xAA, 0x55, 0x01, 0x00, 0xA0, 0x00, 0x78, 0x00, 0x02, 0x01, 0x02, 0x01, 0x04})
+		if info.Version != "1.2.4" {
+			t.Fatalf("version = %q", info.Version)
+		}
+		if info.Caps == nil || *info.Caps != 1 {
+			t.Fatalf("caps = %v", info.Caps)
+		}
+		if got := SummarizeResponse(info); got != "status=0 160x120 fmt=2 v1.2.4 caps=0x01" {
+			t.Fatalf("summary = %q", got)
+		}
+	})
+
+	t.Run("thermal_read", func(t *testing.T) {
+		data := make([]byte, 28)
+		data[0], data[1], data[2], data[3] = 0xAA, 0x55, 0x07, 0x00
+		setU16(data, 4, 24)
+		setU16(data, 6, 32)
+		data[8], data[9] = 1, 0x02
+		setU16(data, 10, 1)
+		setU32(data, 12, 1234)
+		setU16(data, 16, 2534)
+		setU16(data, 18, 2500)
+		setU16(data, 20, 1800)
+		setU16(data, 22, 3100)
+		setU16(data, 24, 2367)
+
+		info := DecodeResponse(data)
+		if info.Name != "THERMAL_READ" || info.Thermal == nil {
+			t.Fatalf("thermal 未解码: %+v", info)
+		}
+		if info.Thermal.Cols != 32 || info.Thermal.Rows != 24 || info.Thermal.Seq != 1234 || info.Thermal.Center != 2367 {
+			t.Fatalf("thermal 字段 = %+v", info.Thermal)
+		}
+		want := "status=0 32x24 fmt=1 flags=0x02 seq=1234 ta=25.34 center=23.67"
+		if got := SummarizeResponse(info); got != want {
+			t.Fatalf("summary = %q，期望 %q", got, want)
+		}
+	})
+
 	settings := make([]byte, 44)
 	settings[0], settings[1], settings[2], settings[3] = 0xAA, 0x55, 0x03, 0x00
 	setU32(settings, 4, 3000)
@@ -224,6 +264,19 @@ func TestDecodeResponse(t *testing.T) {
 			t.Fatalf("language = %v/%q", s.Language, s.LanguageName)
 		}
 		want := "status=0 fps_idx=2 style=black_hot bl=80 lang=zh rtc=2026-11-20 12:34:56"
+		if got := SummarizeResponse(info); got != want {
+			t.Fatalf("summary = %q，期望 %q", got, want)
+		}
+	})
+
+	t.Run("settings_48", func(t *testing.T) {
+		data := append(append([]byte(nil), settings...), 0, 0, 0, 0)
+		setU32(data, 44, 1)
+		info := DecodeResponse(data)
+		if info.Settings == nil || info.Settings.ScaleAlgorithm == nil || info.Settings.ScaleName != "bilinear" {
+			t.Fatalf("插值方式未解析: %+v", info.Settings)
+		}
+		want := "status=0 fps_idx=2 style=black_hot bl=80 lang=zh rtc=2026-11-20 12:34:56 scale=bilinear"
 		if got := SummarizeResponse(info); got != want {
 			t.Fatalf("summary = %q，期望 %q", got, want)
 		}

@@ -17,6 +17,9 @@ var styleLabels = []string{"铁红", "彩虹", "白热", "黑热"}
 // 顺序与 protocol.FPSLevel 常量一致。
 var fpsLabels = []string{"0.5 Hz", "1 Hz", "2 Hz", "4 Hz", "8 Hz", "16 Hz", "32 Hz", "64 Hz"}
 
+// 顺序与 protocol.ScaleAlgorithm 常量一致。
+var scaleLabels = []string{"最近邻", "双线性"}
+
 var settingsSections = []string{"设备与外观", "画面叠加", "成像", "传感器", "时间与维护"}
 
 var settingsNavKeys = []string{
@@ -40,11 +43,13 @@ type Page struct {
 	showCenter    bool
 	showHistogram bool
 
-	style      string
-	fps        string
-	language   int
-	emissivity float64
-	backlight  float64
+	style          string
+	fps            string
+	scale          int
+	scaleSupported bool
+	language       int
+	emissivity     float64
+	backlight      float64
 
 	themeIndex   int
 	closeToTray  bool
@@ -59,6 +64,7 @@ func New(a *app.App, store *prefs.Store) *Page {
 		prefs:        store,
 		style:        styleLabels[0],
 		fps:          fpsLabels[4],
+		scale:        1,
 		emissivity:   0.95,
 		backlight:    500,
 		notifyDevice: prefs.Default().NotifyDevice,
@@ -153,6 +159,13 @@ func (p *Page) load(s protocol.Settings) {
 	p.showHistogram = s.ShowHistogram
 	p.style = styleLabel(s.Style)
 	p.fps = fpsLabel(s.FPS)
+	p.scaleSupported = s.HasScaleAlgorithm
+	if s.HasScaleAlgorithm {
+		p.scale = int(s.ScaleAlgorithm)
+		if p.scale < 0 || p.scale >= len(scaleLabels) {
+			p.scale = 1
+		}
+	}
 	p.language = languageSegment(s.Language)
 
 	emissivity := float64(s.Emissivity)
@@ -215,6 +228,11 @@ func (p *Page) buildPatch(s protocol.Settings) (protocol.SettingsPatch, bool) {
 	if p.fps != fpsLabel(s.FPS) {
 		v := fpsValue(p.fps)
 		patch.FPS = &v
+		changed = true
+	}
+	if s.HasScaleAlgorithm && p.scale != int(s.ScaleAlgorithm) {
+		v := protocol.ScaleAlgorithm(p.scale)
+		patch.ScaleAlgorithm = &v
 		changed = true
 	}
 	if p.language != languageSegment(s.Language) {

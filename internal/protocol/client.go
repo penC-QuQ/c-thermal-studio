@@ -59,11 +59,16 @@ type DeviceInfo struct {
 	PixelFormat  uint8
 	VersionMajor uint8
 	VersionMinor uint8
+	VersionPatch uint8
+	HasPatch     bool
 	Caps         DeviceCaps
 }
 
 func (d DeviceInfo) Version() string {
-	return fmt.Sprintf("%d.%d", d.VersionMajor, d.VersionMinor)
+	if !d.HasPatch {
+		return fmt.Sprintf("%d.%d", d.VersionMajor, d.VersionMinor)
+	}
+	return fmt.Sprintf("%d.%d.%d", d.VersionMajor, d.VersionMinor, d.VersionPatch)
 }
 
 func buildFrame(cmd byte, payload []byte) []byte {
@@ -134,6 +139,10 @@ func (c *Client) Ping() (DeviceInfo, error) {
 	}
 	if len(resp) >= 12 {
 		info.Caps = DeviceCaps(resp[11])
+	}
+	if len(resp) >= 13 {
+		info.VersionPatch = resp[12]
+		info.HasPatch = true
 	}
 	return info, nil
 }

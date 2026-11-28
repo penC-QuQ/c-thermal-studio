@@ -54,6 +54,7 @@ const (
 	ParamEmissivity
 	ParamReset
 	ParamLanguage
+	ParamScaleAlgorithm
 )
 
 type Key byte
@@ -185,5 +186,23 @@ func ParseLanguage(name string) (Language, error) {
 		return LanguageZH, nil
 	default:
 		return 0, fmt.Errorf("未知语言: %q（支持 en/zh）", name)
+	}
+}
+
+type ScaleAlgorithm byte
+
+const (
+	ScaleNearestNeighbor ScaleAlgorithm = 0
+	ScaleBilinearFast    ScaleAlgorithm = 1
+)
+
+func (s ScaleAlgorithm) String() string {
+	switch s {
+	case ScaleNearestNeighbor:
+		return "nearest"
+	case ScaleBilinearFast:
+		return "bilinear"
+	default:
+		return fmt.Sprintf("ScaleAlgorithm(%d)", byte(s))
 	}
 }
